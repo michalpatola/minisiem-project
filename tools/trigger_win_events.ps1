@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Generuje kontrolowane zdarzenia Windows Security Event ID 4625 (nieudane logowanie sieciowe SMB/IPC$)
     na maszynie lokalnej (127.0.0.1) w celu przetestowania potoku miniSIEM (LogCollector -> Parquet -> LogAnalyzer).
@@ -22,7 +22,9 @@
     powershell -ExecutionPolicy Bypass -File .\tools\trigger_win_events.ps1 -Count 6 -TargetIp 192.168.56.1
 #>
 
+# Blok deklaracji parametrów skryptu PowerShell (odpowiednik argparse w Pythonie).
 param(
+    # Atrybut ValidateRange ogranicza liczbę prób do bezpiecznego przedziału 1..25.
     [ValidateRange(1, 25)]
     [int]$Count = 6,
 
@@ -30,14 +32,19 @@ param(
 
     [string]$TargetIp = "127.0.0.1",
 
+    # Parametr typu [switch] działa jak flaga logiczna (obecna = $true, brak = $false).
     [switch]$TestHtmlLogin
 )
 
+# 1. Walidacja formatu podanego adresu IP przy użyciu klasy .NET System.Net.IPAddress.
 $ParsedIp = $null
 if (-not [System.Net.IPAddress]::TryParse($TargetIp, [ref]$ParsedIp)) {
     Write-Error "[BŁĄD] Niepoprawny adres IP '$TargetIp'."
     exit 1
 }
+
+# 2. Zabezpieczenie laboratoryjne (RFC 1918 + loopback):
+#    sprawdzamy oktety adresu IPv4, aby zablokować próby przeciwko publicznym serwerom w sieci.
 $IpBytes = $ParsedIp.GetAddressBytes()
 $IsPrivateOrLoopback = (
     [System.Net.IPAddress]::IsLoopback($ParsedIp) -or
@@ -52,13 +59,16 @@ if (-not $IsPrivateOrLoopback) {
     exit 1
 }
 
+# 3. Wybór testowej nazwy użytkownika: zwykła nazwa albo bezpieczny payload testowy XSS.
 $EffectiveUser = if ($TestHtmlLogin) { "<img_src=x_onerror=alert(1)>" } else { $Username }
 
 Write-Host "[INFO] Generowanie $Count zdarzeń Event ID 4625 przez \\$TargetIp\IPC$ (konto: $EffectiveUser)..." -ForegroundColor Cyan
 
+# 4. Pętla wysyłająca serię nieudanych logowań sieciowych (SMB IPC$), które Windows zapisuje
+#    w dzienniku Security jako Event ID 4625 z adresem źródłowym `$TargetIp` i kontem `$EffectiveUser`.
 for ($i = 1; $i -le $Count; $i++) {
     $WrongPass = "WrongLabPass_$i!"
-    # Wywołanie net.exe bezpośrednio z argumentami (bez powłoki pośredniej) wywołuje logowanie sieciowe (LogonType 3)
+    # Operator `&` wywołuje `net.exe` bezpośrednio z listą argumentów; `2>&1` oraz `$null =` wyciszają oczekiwany komunikat błędu dostępu.
     $null = & net.exe use "\\$TargetIp\IPC$" $WrongPass "/user:$EffectiveUser" 2>&1
     Write-Host "  [$i/$Count] Wysłano nieudaną próbę uwierzytelnienia SMB do $TargetIp."
     Start-Sleep -Milliseconds 250

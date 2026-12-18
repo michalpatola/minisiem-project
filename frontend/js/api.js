@@ -1,5 +1,8 @@
 /**
- * Centralny klient HTTP REST API (js/api.js).
+ * Centralny klient HTTP REST API (`js/api.js`).
+ *
+ * Wszystkie zapytania sieciowe do backendu FastAPI (`http://127.0.0.1:8000/api`) przechodzą
+ * przez ten jeden moduł (wzorzec warstwy dostępu do danych — Data Access Layer).
  *
  * Gotowe w starterze:
  * - Wrapper `request()` (token JWT w pamięci RAM modułu + obsługa ciasteczka `HttpOnly`
@@ -12,15 +15,19 @@
  * - Etap 2–5: Uzupełnij metody `getTelemetry`, `fetchHostLogs`, `getAlerts` w obiekcie `logsApi`.
  */
 
-// Dopasowanie hosta (127.0.0.1 vs localhost) do paska adresu przeglądarki gwarantuje,
-// że ciasteczko sesyjne HttpOnly (SameSite=Lax) działa poprawnie również po odświeżeniu F5.
+// Dopasowanie hosta (`127.0.0.1` vs `localhost`) do paska adresu przeglądarki gwarantuje,
+// że ciasteczko sesyjne HttpOnly (`SameSite=Lax`) jest uznawane za ten sam site i działa także po F5.
 const API_HOST =
   typeof window !== "undefined" && window.location.hostname === "localhost"
     ? "localhost"
     : "127.0.0.1";
 const API_BASE = `http://${API_HOST}:8000/api`;
 
+// Zmienna prywatna modułu ES6 — token JWT trzymany WYŁĄCZNIE w pamięci RAM (nie w `localStorage`!),
+// dzięki czemu w razie XSS nie da się go odczytać z trwałego magazynu przeglądarki.
+// Po odświeżeniu F5 ta zmienna zeruje się do `null`, ale rolę uwierzytelnienia przejmuje ciasteczko `HttpOnly`.
 let authToken = null;
+// Funkcja zwrotna (rejestrowana przez `auth.js`), uruchamiana automatycznie gdy serwer zwróci HTTP 401.
 let onUnauthorizedCallback = null;
 
 export function setToken(token) {
@@ -40,16 +47,21 @@ export function onUnauthorized(callback) {
 }
 
 /**
- * Bazowy wrapper dla zapytań Fetch API z obsługą sesji i błędów sieciowych.
+ * Bazowy wrapper dla zapytań `Fetch API` z automatycznym doklejaniem tokena, ciasteczek,
+ * nagłówka `Content-Type: application/json` oraz centralną obsługą błędów sieciowych i HTTP 401.
  */
 async function request(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
+  // Kopiujemy ewentualne własne nagłówki z `options`, aby nie modyfikować obiektu wywołującego.
   const headers = { ...(options.headers || {}) };
 
+  // Jeśli mamy token w RAM (świeżo po logowaniu), dołączamy nagłówek `Authorization: Bearer ...`.
   if (authToken) {
     headers["Authorization"] = `Bearer ${authToken}`;
   }
 
+  // Dla zwykłych obiektów JSON (czyli gdy body istnieje i nie jest formularzem `FormData` ani `URLSearchParams`)
+  // automatycznie ustawiamy nagłówek `Content-Type: application/json`.
   if (
     options.body &&
     !(options.body instanceof FormData) &&
@@ -60,17 +72,22 @@ async function request(endpoint, options = {}) {
 
   let response;
   try {
+    // `credentials: "include"` nakazuje przeglądarce wysyłać i odbierać ciasteczko `HttpOnly`
+    // także w zapytaniach cross-origin (port 5500 -> port 8000).
     response = await fetch(url, {
       ...options,
       headers,
       credentials: "include",
     });
   } catch {
+    // `fetch()` rzuca wyjątek głównie przy braku połączenia sieciowego, wyłączonym backendzie lub błędzie CORS.
     throw new Error(
       "Brak łączności z serwerem API (sprawdź, czy backend działa pod adresem http://127.0.0.1:8000)."
     );
   }
 
+  // Jeśli sesja wygasła lub token jest nieważny (401 na trasie innej niż samo logowanie),
+  // czyścimy token w RAM i powiadamiamy `auth.js`, który wyloguje interfejs.
   if (response.status === 401 && endpoint !== "/auth/login") {
     clearToken();
     if (typeof onUnauthorizedCallback === "function") {
@@ -82,7 +99,8 @@ async function request(endpoint, options = {}) {
 }
 
 /**
- * Pomocnicze odczytanie komunikatu błędu z odpowiedzi JSON FastAPI (400 / 401 / 404 / 422 / 501 / 502).
+ * Pomocnicze odczytanie czytelnego komunikatu błędu z odpowiedzi JSON FastAPI
+ * (obsługuje zarówno `HTTPException` z polem `detail: string`, jak i błędy walidacji Pydantic 422 z listą `detail: [...]`).
  */
 async function extractErrorMessage(res, fallbackMessage) {
   let data = {};
@@ -91,9 +109,11 @@ async function extractErrorMessage(res, fallbackMessage) {
   } catch {
     data = {};
   }
+  // Standardowy błąd biznesowy FastAPI (`raise HTTPException(detail="...")`).
   if (typeof data.detail === "string") {
     return data.detail;
   }
+  // Błąd walidacji Pydantic v2 (422): tablica obiektów `{ loc, msg, type }`.
   if (Array.isArray(data.detail) && data.detail.length > 0) {
     return data.detail.map((item) => item.msg).join("; ");
   }
@@ -101,9 +121,10 @@ async function extractErrorMessage(res, fallbackMessage) {
 }
 
 /**
- * GOTOWE: Klient uwierzytelniania (/api/auth) — zgodny z auth.js z Lab 03.
+ * GOTOWE: Klient uwierzytelniania (`/api/auth`) — zgodny z `auth.js` z Lab 03.
  */
 export const authApi = {
+  /** Rejestruje nowe konto (zawsze dostaje rolę `ANALYST` po stronie backendu). */
   async register(username, password) {
     const res = await request("/auth/register", {
       method: "POST",
@@ -115,7 +136,9 @@ export const authApi = {
     return await res.json();
   },
 
+  /** Loguje użytkownika formularzem `OAuth2PasswordRequestForm` (`application/x-www-form-urlencoded`). */
   async login(username, password) {
+    // Backend używa `OAuth2PasswordRequestForm`, który wymaga kodowania formularzowego, a nie JSON!
     const params = new URLSearchParams();
     params.append("username", username);
     params.append("password", password);
@@ -131,15 +154,17 @@ export const authApi = {
     return await res.json();
   },
 
+  /** Unieważnia ciasteczko `HttpOnly` po stronie serwera oraz czyści token z pamięci RAM. */
   async logout() {
     try {
       await request("/auth/logout", { method: "POST" });
     } catch {
-      // Ignorujemy błąd sieciowy podczas wylogowania
+      // Ignorujemy błąd sieciowy podczas wylogowania — lokalny stan i tak musimy wyczyścić.
     }
     clearToken();
   },
 
+  /** Pobiera profil zalogowanego użytkownika (`{ id, username, role }`) lub zwraca `null` przy braku sesji. */
   async getMe() {
     const res = await request("/auth/me");
     if (!res.ok) {
@@ -154,7 +179,8 @@ export const authApi = {
 };
 
 /**
- * WZORZEC GOTOWY: Klient zarządzania maszynami (/api/hosts).
+ * WZORZEC GOTOWY: Klient zarządzania monitorowanymi maszynami (`/api/hosts`).
+ * Zwróć uwagę na `encodeURIComponent(hostId)` przy wstawianiu ID do ścieżki URL.
  */
 export const hostsApi = {
   async getAll() {
@@ -194,12 +220,13 @@ export const hostsApi = {
     if (!res.ok) {
       throw new Error(await extractErrorMessage(res, "Nie udało się usunąć maszyny."));
     }
+    // DELETE zwraca status 204 No Content (puste body), więc nie wywołujemy `res.json()`.
     return true;
   },
 };
 
 /**
- * TODO (Etap 1): Klient rejestru reputacji adresów IP (/api/iocs).
+ * TODO (Etap 1): Klient rejestru reputacji adresów IP (`/api/iocs`).
  * Wzoruj się na obiekcie `hostsApi` powyżej.
  */
 export const iocsApi = {

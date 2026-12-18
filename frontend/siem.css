@@ -1,9 +1,14 @@
 /* =================================================================== */
-/* siem.css — Surowa siatka układu widoków, kart i tabel miniSIEM      */
-/* Arkusz pobiera paletę kolorów i zaokrąglenia ze zmiennych CSS       */
-/* zdefiniowanych przez zespół w pliku style.css (:root i body.dark).  */
+/* siem.css — Siatka układu widoków, kart, tabel i modali miniSIEM     */
+/*                                                                     */
+/* Architektura CSS:                                                   */
+/* Ten plik odpowiada za układ (Grid/Flexbox) i komponenty domenowe.   */
+/* Kolory i zaokrąglenia pobiera łańcuchem `var(--zmienna, fallback)`  */
+/* ze zmiennych CSS zdefiniowanych przez zespół w `style.css`          */
+/* (`:root` dla motywu jasnego oraz `body.dark` dla motywu ciemnego).  */
 /* =================================================================== */
 
+/* Zmienne wewnętrzne komponentów SIEM — dziedziczą paletę ze `style.css`. */
 :root {
   --siem-bg: var(--bg, var(--bg-color, #ffffff));
   --siem-surface: var(--card-bg, var(--surface-color, #ffffff));
@@ -12,14 +17,17 @@
   --siem-accent: var(--primary, var(--accent-color, #111111));
   --siem-border: var(--border, var(--border-color, #888888));
   --siem-radius: var(--radius, var(--border-radius, 0px));
+  /* Czcionka o stałej szerokości dla adresów IP, portów, metryk i podglądu `raw_log`. */
   --siem-font-mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
 
+  /* Kolory semantyczne dla poziomów alertów, statusów maszyn oraz reputacji IP. */
   --siem-critical: var(--critical-color, #b91c1c);
   --siem-warning: var(--warning-color, #b45309);
   --siem-ok: var(--ok-color, #15803d);
   --siem-info: var(--info-color, #333333);
 }
 
+/* Przełączenie palety po ustawieniu klasy `dark` na `<body>` (przez `#themeToggle`). */
 body.dark {
   --siem-bg: var(--bg, var(--bg-color, #121212));
   --siem-surface: var(--card-bg, var(--surface-color, #1e1e1e));
@@ -29,11 +37,12 @@ body.dark {
   --siem-border: var(--border, var(--border-color, #555555));
 }
 
+/* Uniwersalna klasa ukrywająca widoki/zakładki/banery — `!important` gwarantuje wygraną nad `display: flex/grid`. */
 .hidden {
   display: none !important;
 }
 
-/* Zakładki widoków w nawigacji <nav> */
+/* Zakładki widoków (`Monitoring` / `Konfiguracja`) w górnym pasku `<nav>`. */
 .siem-nav-tabs {
   display: inline-flex;
   gap: 0.4rem;
@@ -51,6 +60,7 @@ body.dark {
   cursor: pointer;
 }
 
+/* Wyróżnienie aktualnie aktywnej zakładki (klasa `.active` przełączana przez `setActiveView` w `app.js`). */
 .nav-tab.active {
   background: var(--siem-accent);
   border-color: var(--siem-accent);
@@ -58,7 +68,7 @@ body.dark {
   font-weight: 600;
 }
 
-/* Główny kontener widoków */
+/* Główny kontener widoków (`#viewDashboard` oraz `#viewConfig`): układ pionowy z odstępami między sekcjami. */
 .siem-view {
   max-width: 1240px;
   margin: 1.25rem auto;
@@ -68,12 +78,14 @@ body.dark {
   gap: 1.25rem;
 }
 
+/* Wyśrodkowana karta informacyjna dla niezalogowanego użytkownika (`#guestNotice`). */
 .siem-guest-notice {
   max-width: 640px;
   margin: 3rem auto;
   text-align: center;
 }
 
+/* Nagłówek sekcji z tytułem po lewej i przyciskiem akcji (np. "Odśwież dane") po prawej. */
 .siem-section-header {
   display: flex;
   justify-content: space-between;
@@ -84,6 +96,7 @@ body.dark {
 
 .siem-section-header h1 {
   margin: 0;
+  /* `clamp(min, preferowany, max)` płynnie skaluje rozmiar nagłówka względem szerokości okna. */
   font-size: clamp(1.3rem, 2.2vw, 1.75rem);
 }
 
@@ -92,7 +105,7 @@ body.dark {
   font-size: 1.15rem;
 }
 
-/* Karty i banery komunikatów */
+/* Uniwersalna karta (tło powierzchni, obramowanie, zaokrąglenie ze zmiennych CSS). */
 .siem-card {
   background: var(--siem-surface);
   color: var(--siem-text);
@@ -101,6 +114,7 @@ body.dark {
   padding: 1.1rem 1.25rem;
 }
 
+/* Baner statusu operacji (`#dashboardStatus`, `#configStatus`) z wariantami `.error` i `.success`. */
 .siem-status-banner {
   padding: 0.65rem 0.9rem;
   border-radius: var(--siem-radius);
@@ -119,7 +133,7 @@ body.dark {
   color: var(--siem-ok);
 }
 
-/* Siatka podsumowania liczbowego */
+/* Responsywna siatka 3 kafelków KPI (automatycznie układa kolumny od min. 200px szerokości). */
 .siem-kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -151,7 +165,7 @@ body.dark {
   font-size: 0.88rem;
 }
 
-/* Siatka kart monitorowanych maszyn */
+/* Responsywna siatka kart monitorowanych maszyn (`#hostsContainer`). */
 .siem-hosts-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
@@ -164,6 +178,7 @@ body.dark {
   gap: 0.75rem;
 }
 
+/* Górny pasek pojedynczej karty hosta: nazwa/IP/OS po lewej + odznaka ACTIVE/INACTIVE po prawej. */
 .siem-host-header {
   display: flex;
   justify-content: space-between;
@@ -182,6 +197,7 @@ body.dark {
   color: var(--siem-muted);
 }
 
+/* Ramka z metrykami telemetrii (CPU, RAM, Dysk, Uptime, Status) w 2 kolumnach. */
 .siem-telemetry-box {
   padding: 0.6rem 0.75rem;
   border: 1px dashed var(--siem-border);
@@ -193,13 +209,14 @@ body.dark {
   gap: 0.35rem 0.75rem;
 }
 
+/* Wiersz przycisków akcji (np. "Odśwież metryki" + "Pobierz i analizuj logi" albo "Edytuj" + "Usuń"). */
 .siem-host-actions {
   display: flex;
   gap: 0.5rem;
   flex-wrap: wrap;
 }
 
-/* Przyciski, formularze i paski narzędzi */
+/* Przyciski: bazowy `.siem-btn`, wyróżniony `.siem-btn-primary` oraz destrukcyjny `.siem-btn-danger`. */
 .siem-btn {
   padding: 0.42rem 0.8rem;
   border: 1px solid var(--siem-border);
@@ -228,6 +245,7 @@ body.dark {
   color: #ffffff;
 }
 
+/* Pasek narzędzi nad tabelą alertów (nagłówek po lewej, filtry po prawej). */
 .siem-toolbar {
   display: flex;
   justify-content: space-between;
@@ -245,6 +263,7 @@ body.dark {
   font-size: 0.86rem;
 }
 
+/* Dwukolumnowa siatka widoku Konfiguracja: po lewej Maszyny, po prawej Rejestr IP (IoC). */
 .siem-config-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
@@ -252,6 +271,7 @@ body.dark {
   align-items: start;
 }
 
+/* Układ pionowy formularzy oraz dwukolumnowe wiersze pól `.siem-form-row`. */
 .siem-form {
   display: flex;
   flex-direction: column;
@@ -295,7 +315,7 @@ body.dark {
   font-size: 0.88rem;
 }
 
-/* Tabele i znaczniki poziomów */
+/* Tabele danych — wrapper z `overflow-x: auto` umożliwia poziome przewijanie tabeli na małych ekranach. */
 .siem-table-wrap {
   overflow-x: auto;
 }
@@ -324,6 +344,7 @@ body.dark {
   font-family: var(--siem-font-mono);
 }
 
+/* Pigułkowe odznaki statusów (`.siem-badge`) — ramka dziedziczy kolor tekstu przez `currentColor`. */
 .siem-badge {
   display: inline-block;
   padding: 0.15rem 0.5rem;
@@ -334,6 +355,7 @@ body.dark {
   border: 1px solid currentColor;
 }
 
+/* Warianty kolorystyczne odznak używane w JS dla alertów, telemetrii i reputacji IP. */
 .badge-critical,
 .badge-banned,
 .badge-offline {
@@ -354,7 +376,7 @@ body.dark {
   color: var(--siem-info);
 }
 
-/* Okna modalne HTML5 <dialog> */
+/* Natywne okna modalne HTML5 (`<dialog>`): `#rawLogDialog`, `#hostEditDialog`, `#confirmDeleteDialog`. */
 .siem-dialog {
   width: min(92vw, 620px);
   border: 1px solid var(--siem-border);
@@ -383,6 +405,7 @@ body.dark {
   margin-top: 0.9rem;
 }
 
+/* Pole podglądu oryginalnego wpisu `raw_log` — zawija długie linie (`pre-wrap` + `break-all`) i ogranicza wysokość. */
 .siem-raw-pre {
   background: var(--siem-bg);
   border: 1px solid var(--siem-border);

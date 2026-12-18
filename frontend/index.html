@@ -1,4 +1,7 @@
 <!DOCTYPE html>
+<!-- Główny plik SPA (Single Page Application) frontendu miniSIEM.
+     Cała aplikacja działa w jednym pliku HTML: moduł `js/app.js` przełącza widoki
+     (`#guestNotice`, `#viewDashboard`, `#viewConfig`) przez dodawanie/usuwanie klasy `.hidden`. -->
 <html lang="pl">
 <head>
   <meta charset="UTF-8" />
@@ -7,14 +10,20 @@
 
   <!-- TODO (Etap 1 — OWASP A02/A05:2025): Wstaw tutaj meta-tag Content-Security-Policy (script-src 'self') zgodnie ze specyfikacją -->
 
+  <!-- Kolejność arkuszy CSS ma znaczenie:
+       1. `style.css` definiuje bazę i zmienne kolorów (`:root` i `body.dark` — w Etapie 5),
+       2. `auth.css` i `siem.css` korzystają ze zmiennych zdefiniowanych w `style.css`. -->
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="auth.css" />
   <link rel="stylesheet" href="siem.css" />
 
+  <!-- `type="module"` włącza moduły ES6 (`import`/`export`) i automatycznie odracza wykonanie skryptu
+       do czasu sparsowania całego drzewa DOM (działa jak `defer`). -->
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
-  <!-- Pasek nawigacji (kontrakt DOM zgodny z auth.js oraz app.js) -->
+  <!-- Pasek nawigacji (kontrakt DOM zgodny z `auth.js` oraz `app.js`).
+       Uwaga: identyfikatory `id="..."` są wykorzystywane bezpośrednio przez `document.querySelector(...)` w JS. -->
   <header class="site-header">
     <nav class="site-nav" aria-label="Główna nawigacja aplikacji">
       <div class="site-brand">
@@ -22,16 +31,21 @@
         <span class="siem-muted">Panel monitoringu bezpieczeństwa</span>
       </div>
 
+      <!-- Zakładki widoków — domyślnie ukryte (`.hidden`) do momentu zalogowania.
+           W Etapie 1 przycisk `#navConfig` będzie dodatkowo ukrywany dla roli `ANALYST`. -->
       <div id="siemNavTabs" class="siem-nav-tabs hidden">
         <button id="navDashboard" type="button" class="nav-tab active">Monitoring</button>
         <button id="navConfig" type="button" class="nav-tab">Konfiguracja</button>
       </div>
 
       <div class="site-controls">
+        <!-- Przełącznik motywu jasny/ciemny (obsługiwany w `initThemeToggle` w Etapie 5) -->
         <button id="themeToggle" type="button" class="siem-btn" aria-label="Przełącz motyw jasny/ciemny">
           Motyw
         </button>
 
+        <!-- Kontrakt paska sesji wymagany przez moduł `js/auth.js`:
+             `#loginBtn` (widoczny dla gościa), `#userInfo`, `#loggedUsername` i `#logoutBtn` (po zalogowaniu). -->
         <div id="userSession" class="user-session">
           <button id="loginBtn" type="button">Zaloguj</button>
           <div id="userInfo" class="user-info hidden">
@@ -44,7 +58,7 @@
   </header>
 
   <main>
-    <!-- Ekran informacyjny przed zalogowaniem -->
+    <!-- Ekran startowy widoczny przed zalogowaniem (ukrywany przez `onLoginSuccess` w `app.js`). -->
     <section id="guestNotice" class="siem-card siem-guest-notice">
       <h2>System monitorowania zdarzeń bezpieczeństwa miniSIEM</h2>
       <p>
@@ -58,6 +72,7 @@
 
     <!-- =================================================================== -->
     <!-- WIDOK 1: PANEL MONITORINGU (#viewDashboard)                         -->
+    <!-- Dostępny dla obu ról (`ADMIN` oraz `ANALYST`).                      -->
     <!-- =================================================================== -->
     <section id="viewDashboard" class="siem-view hidden" aria-labelledby="dashboardHeading">
       <header class="siem-section-header">
@@ -65,9 +80,13 @@
         <button id="refreshHostsBtn" type="button" class="siem-btn">Odśwież dane</button>
       </header>
 
+      <!-- Pasek komunikatów operacyjnych (np. sukces pobrania logów lub błąd SSH).
+           `aria-live="polite"` informuje czytniki ekranu o nowych komunikatach bez przerywania. -->
       <div id="dashboardStatus" class="siem-status-banner hidden" role="status" aria-live="polite"></div>
 
-      <!-- Kafelki podsumowania liczbowego -->
+      <!-- Kafelki podsumowania liczbowego (KPI):
+           - `#kpiHostsCount` aktualizowane w `renderHostsCards`,
+           - `#kpiAlertsTotal` i `#kpiCriticalCount` aktualizowane w `renderAlertsTable` (Etap 5). -->
       <div class="siem-kpi-grid">
         <article class="siem-card siem-kpi-card">
           <span class="siem-kpi-label">Monitorowane maszyny</span>
@@ -83,13 +102,13 @@
         </article>
       </div>
 
-      <!-- Karty monitorowanych maszyn (LOCAL i SSH) -->
+      <!-- Kontener na dynamiczne karty monitorowanych maszyn (generowane bezpiecznie przez `createEl` w `app.js`). -->
       <section class="siem-subsection" aria-labelledby="hostsSectionHeading">
         <h2 id="hostsSectionHeading">Stan monitorowanych maszyn</h2>
         <div id="hostsContainer" class="siem-hosts-grid"></div>
       </section>
 
-      <!-- Tabela wykrytych alertów z filtrami -->
+      <!-- Tabela wykrytych alertów z filtrami po poziomie ważności (`#filterSeverity`) i maszynie (`#filterHost`). -->
       <section class="siem-subsection siem-card" aria-labelledby="alertsSectionHeading">
         <div class="siem-toolbar">
           <h2 id="alertsSectionHeading">Wykryte alerty bezpieczeństwa</h2>
@@ -103,6 +122,7 @@
             </select>
 
             <label for="filterHost">Maszyna:</label>
+            <!-- Lista opcji `<option>` jest wypełniana dynamicznie z bazy w `populateHostFilter`. -->
             <select id="filterHost">
               <option value="">Wszystkie maszyny</option>
             </select>
@@ -125,6 +145,7 @@
                 <th>Szczegóły</th>
               </tr>
             </thead>
+            <!-- Wiersze `<tr>` wstawiane wyłącznie metodą `createEl` (`textContent`) w `renderAlertsTable`. -->
             <tbody id="alertsBody"></tbody>
           </table>
         </div>
@@ -133,19 +154,22 @@
 
     <!-- =================================================================== -->
     <!-- WIDOK 2: KONFIGURACJA (#viewConfig)                                 -->
+    <!-- Przeznaczony dla roli `ADMIN` (zarządzanie maszynami i rejestrem IP). -->
     <!-- =================================================================== -->
     <section id="viewConfig" class="siem-view hidden" aria-labelledby="configHeading">
       <header class="siem-section-header">
         <h1 id="configHeading">Konfiguracja maszyn i rejestru adresów IP</h1>
       </header>
 
+      <!-- Baner komunikatów w widoku konfiguracji (np. "Dodano maszynę..." lub komunikat błędu 400/403/422). -->
       <div id="configStatus" class="siem-status-banner hidden" role="status" aria-live="polite"></div>
 
       <div class="siem-config-grid">
-        <!-- Panel A: Zarządzanie maszynami (hosts) -->
+        <!-- Panel A: Formularz dodawania oraz tabela administracyjna maszyn (`hosts`). -->
         <section class="siem-card" aria-labelledby="hostsAdminHeading">
           <h2 id="hostsAdminHeading">Rejestr monitorowanych maszyn</h2>
 
+          <!-- Formularz obsługiwany zdarzeniem `submit` w `initApp()` -> wywołuje `hostsApi.create(payload)`. -->
           <form id="hostForm" class="siem-form">
             <div class="siem-form-row">
               <div class="siem-field">
@@ -202,15 +226,17 @@
                   <th>Akcje</th>
                 </tr>
               </thead>
+              <!-- Wiersze tabeli generowane przez `renderHostsAdminTable` w `app.js`. -->
               <tbody id="hostsListAdmin"></tbody>
             </table>
           </div>
         </section>
 
-        <!-- Panel B: Rejestr reputacji adresów IP (ip_registry) -->
+        <!-- Panel B: Formularz i tabela Rejestru Reputacji IP (`ip_registry` / IoC). -->
         <section class="siem-card" aria-labelledby="iocAdminHeading">
           <h2 id="iocAdminHeading">Rejestr reputacji adresów IP</h2>
 
+          <!-- Formularz obsługiwany w `initApp()` -> wywołuje `iocsApi.create(...)`. -->
           <form id="iocForm" class="siem-form">
             <div class="siem-form-row">
               <div class="siem-field">
@@ -246,6 +272,7 @@
                   <th>Akcje</th>
                 </tr>
               </thead>
+              <!-- Wiersze tabeli generowane przez `renderIocsAdminTable` w `app.js` (Etap 1). -->
               <tbody id="iocListAdmin"></tbody>
             </table>
           </div>
@@ -255,24 +282,28 @@
 
     <!-- =================================================================== -->
     <!-- NATYWNE OKNA DIALOGOWE HTML5 (<dialog>)                             -->
+    <!-- Zastępują zakazane w projekcie blokujące funkcje `alert`/`confirm`. -->
+    <!-- Otwierane metodą `dialog.showModal()` i zamykane `dialog.close()`.  -->
     <!-- =================================================================== -->
 
-    <!-- Podgląd pełnego surowego wpisu logu (raw_log) -->
+    <!-- Podgląd pełnego surowego wpisu logu (`raw_log`) — wypełniany WYŁĄCZNIE przez `textContent` (ochrona przed XSS). -->
     <dialog id="rawLogDialog" class="siem-dialog">
       <div class="siem-dialog-header">
         <h3 id="rawLogTitle">Szczegóły zarejestrowanego zdarzenia</h3>
         <button id="closeRawLogBtn" type="button" class="siem-btn">Zamknij</button>
       </div>
       <p id="rawLogMeta" class="siem-muted"></p>
+      <!-- Znacznik `<pre>` zachowuje formatowanie i białe znaki surowego wpisu z dziennika OS. -->
       <pre id="rawLogContent" class="siem-raw-pre"></pre>
     </dialog>
 
-    <!-- Edycja parametrów maszyny -->
+    <!-- Okno modalne edycji parametrów wybranej maszyny (wypełniane przez `openHostEditModal`). -->
     <dialog id="hostEditDialog" class="siem-dialog">
       <div class="siem-dialog-header">
         <h3>Edycja maszyny</h3>
       </div>
       <form id="hostEditForm" class="siem-form">
+        <!-- Ukryte pole przechowujące `id` edytowanego hosta, przekazywane później do `PUT /api/hosts/{id}`. -->
         <input id="editHostId" type="hidden" />
         <div class="siem-field">
           <label for="editHostHostname">Nazwa hosta:</label>
@@ -320,7 +351,7 @@
       </form>
     </dialog>
 
-    <!-- Nieblokujące potwierdzenie usunięcia rekordu -->
+    <!-- Wspólne okno potwierdzenia usunięcia rekordu (używane dla hostów i wpisów IoC przez `askDeleteConfirmation`). -->
     <dialog id="confirmDeleteDialog" class="siem-dialog">
       <h3>Potwierdzenie usunięcia</h3>
       <p id="confirmDeleteText"></p>

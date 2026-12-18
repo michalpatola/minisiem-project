@@ -1,7 +1,12 @@
 /* =================================================================== */
 /* auth.css - Minimalne style dla logowania i paska sesji (Lab 03)     */
+/* Stylizuje pasek użytkownika w nawigacji oraz okno `<dialog id="authDialog">` */
+/* wstrzykiwane dynamicznie przez moduł `js/auth.js`.                  */
 /* =================================================================== */
 
+/* Mapowanie zmiennych motywu jasnego: jeśli w `style.css` zdefiniowano
+   `--card-bg`, `--text`, `--border`, `--primary`, zostaną użyte automatycznie;
+   w przeciwnym razie zadziałają wartości zapasowe (fallbacki) po przecinku. */
 :root {
   --auth-bg: var(--card-bg, #ffffff);
   --auth-text: var(--text, #222222);
@@ -9,6 +14,7 @@
   --auth-primary: var(--primary, #1976d2);
 }
 
+/* Nadpisanie zmiennych po dodaniu klasy `dark` do `<body>` (motyw ciemny). */
 body.dark {
   --auth-bg: var(--card-bg, #222222);
   --auth-text: var(--text, #f5f5f5);
@@ -16,7 +22,7 @@ body.dark {
   --auth-primary: var(--primary, #90caf9);
 }
 
-/* Pasek tożsamości w nawigacji */
+/* Pasek tożsamości w nawigacji (`#userSession`, `#userInfo`, przyciski Zaloguj/Wyloguj). */
 .user-session, .user-info { display: flex; align-items: center; gap: 0.5rem; }
 .user-session strong { color: var(--auth-primary); }
 .user-session button {
@@ -34,9 +40,10 @@ body.dark {
   background: var(--auth-primary);
   color: #ffffff;
 }
+/* Klasa narzędziowa używana w JS do ukrywania elementów (np. `#loginBtn`, `#userInfo`). */
 .hidden { display: none !important; }
 
-/* Okno modalne logowania */
+/* Okno modalne logowania/rejestracji `<dialog id="authDialog">`. */
 .auth-dialog {
   width: 90%;
   max-width: 340px;
@@ -48,15 +55,17 @@ body.dark {
   font-family: inherit;
 }
 
+/* Nagłówek modala z tytułem po lewej i przyciskiem zamknięcia `×` po prawej. */
 .auth-header { display: flex; justify-content: space-between; align-items: center; }
 .auth-header h3 { margin: 0; }
 .btn-close { background: none; border: none; font-size: 1.5rem; color: var(--auth-text); cursor: pointer; }
 
-/* Komunikaty i pola formularza */
+/* Komunikaty błędów/sukcesu logowania oraz czerwona ramka walidowanego pola formularza. */
 .auth-message { color: #d32f2f; font-size: 0.85rem; margin: 0.5rem 0; }
 .auth-message.success { color: #2e7d32; }
 .error-field { border-color: #d32f2f !important; }
 
+/* Etykiety i pola tekstowe formularza logowania/rejestracji. */
 .auth-dialog label { display: block; font-size: 0.85rem; margin: 0.5rem 0 0.2rem; }
 .auth-dialog input {
   width: 100%;
@@ -68,7 +77,7 @@ body.dark {
   color: var(--auth-text);
 }
 
-/* Przyciski i akcje */
+/* Przycisk główny formularza (submit) oraz link przełączający tryb Logowanie <-> Rejestracja. */
 .form-actions { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 1rem; }
 .form-actions button[type="submit"] {
   padding: 0.5rem;

@@ -1,6 +1,10 @@
 /* =================================================================== */
 /* style.css — Surowy szkielet bazowy (Wireframe)                      */
 /*                                                                     */
+/* Rola pliku: definiuje reset pudełek, typografię, nagłówek, stopkę   */
+/* oraz (w Etapie 5) globalne zmienne CSS motywu jasnego i ciemnego,   */
+/* które automatycznie przejmują arkusze `siem.css` i `auth.css`.      */
+/*                                                                     */
 /* TODO (Etap 5 — Autorska warstwa wizualna):                          */
 /* Zastąp ten surowy czarno-biały szkielet własną warstwą wizualną     */
 /* (możesz zaadaptować swój arkusz `style.css` z Laboratoriów 01–02):  */
@@ -11,12 +15,15 @@
 /*    (stany `:focus-visible`), przyciski oraz stopkę `.site-footer`.  */
 /* =================================================================== */
 
+/* Reset modelu pudełkowego: padding i border wliczają się w szerokość/wysokość elementu,
+   co zapobiega „rozjeżdżaniu” się siatek i pól input o szerokości 100%. */
 *,
 *::before,
 *::after {
   box-sizing: border-box;
 }
 
+/* Bazowe style dokumentu — domyślne czcionki systemowe (brak zewnętrznych fontów CDN!). */
 body {
   margin: 0;
   background: #ffffff;
@@ -25,11 +32,14 @@ body {
   line-height: 1.5;
 }
 
+/* Górny pasek nagłówka z cienką linią oddzielającą od treści głównej. */
 .site-header {
   border-bottom: 1px solid #888888;
   padding: 0.75rem 1rem;
 }
 
+/* Wyśrodkowany kontener nawigacji (max 1240px — spójny z `.siem-view` w `siem.css`).
+   Flexbox z `flex-wrap: wrap` zapewnia responsywność na węższych ekranach. */
 .site-nav {
   max-width: 1240px;
   margin: 0 auto;
@@ -40,18 +50,21 @@ body {
   gap: 0.75rem;
 }
 
+/* Lewa część paska: nazwa aplikacji + podtytuł wyrównane do linii bazowej tekstu. */
 .site-brand {
   display: flex;
   align-items: baseline;
   gap: 0.6rem;
 }
 
+/* Prawa część paska: przycisk przełączania motywu oraz blok logowania/sesji. */
 .site-controls {
   display: flex;
   align-items: center;
   gap: 0.75rem;
 }
 
+/* Stopka na dole strony. */
 .site-footer {
   border-top: 1px solid #888888;
   padding: 1rem;

@@ -1,3 +1,3 @@
 """
-Pakiet konfiguracji i mechanizmów bezpieczeństwa.
+Pakiet konfiguracji (`config.py`) i mechanizmów bezpieczeństwa kryptograficznego (`security.py`).
 """
