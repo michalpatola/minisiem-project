@@ -1,19 +1,19 @@
 """
 Schematy walidacji i serializacji Pydantic v2 dla systemu miniSIEM (app/schemas/siem.py).
+Deserializacja (na wejściu) - rozpakowanie JSON od przeglądarki do obiektu Pythona.
+Walidacja (na wejściu) - sprawdzanie, czy dane są poprawne i bezpieczne.
+Serializacja (na wyjściu) - spakowanie obiektu Pythona do JSON dla przeglądarki.
 
 Dlaczego używamy osobnych schematów *Create, *Update i *Response?
 - `*Create` — waliduje dane przy tworzeniu nowego zasobu (`POST`), wymaga pól obowiązkowych.
 - `*Update` — pozwala na częściową aktualizację (`PUT`), więc wszystkie pola są opcjonalne (`... | None = None`).
 - `*Response` — kontroluje dokładnie, jakie pola trafią w odpowiedzi JSON do klienta.
+Schematy *Response są mniej restrykcyjne, bo odpowiadają za walidację danych z naszej własnej bazy.
 
-Gotowy wzorzec w starterze:
-- Schematy `HostCreate`, `HostUpdate`, `HostResponse` (przykład użycia `Field`, `Literal[...]`,
-  `@field_validator` z modułem `ipaddress` oraz `ConfigDict(from_attributes=True)`).
-
-TODO (Etap 1):
-Wzorując się na schematach `Host*`, zaimplementuj pozostałe schematy (`IOCCreate`, `IOCUpdate`,
-`IOCResponse`, `TelemetryResponse`, `LogFetchResponse`, `AlertResponse`) zgodnie z kontraktem
-w `miniSIEM_specyfikacja.md` (Sekcja 3.2).
+Komplet 9 schematów zgodny z Sekcją 3.2 specyfikacji:
+1. Maszyny: `HostCreate`, `HostUpdate`, `HostResponse`
+2. Rejestr Reputacji IP (IoC - Indicators of Compromise): `IOCCreate`, `IOCUpdate`, `IOCResponse`
+3. Telemetria, potok logów i alerty: `TelemetryResponse`, `LogFetchResponse`, `AlertResponse`
 """
 import ipaddress  # Moduł standardowy Pythona do rygorystycznej walidacji adresów IPv4/IPv6
 from datetime import datetime
@@ -23,17 +23,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # =====================================================================
-# 1. WZORZEC GOTOWY: Schematy dla monitorowanych maszyn (Host)
+# 1. Schematy dla monitorowanych maszyn (Host)
 # =====================================================================
 
 class HostCreate(BaseModel):
     """Schemat wejściowy dodawania nowej maszyny (`POST /api/hosts`)."""
 
-    # `...` = pole obowiązkowe; ograniczenie długości chroni przed pustymi lub przesadnie długimi nazwami.
+    # `...` = pole obowiązkowe (nie ma wartości domyślnej); ograniczenie długości chroni przed pustymi lub przesadnie długimi nazwami.
+    # Field nakłada limity na pole, których przekroczenie kończy się kodem: 422 Unprocessable Entity
     hostname: str = Field(..., min_length=2, max_length=100)
     # Walidacja formatu IP odbywa się w metodzie `validate_ip_address` poniżej (odrzuca np. "127.0.0.1; whoami").
     ip_address: str
-    # `Literal[...]` odrzuca kodem 422 każdą wartość spoza tej zamkniętej trójki (białą lista).
+    # `Literal[...]` odrzuca kodem 422 każdą wartość spoza tej zamkniętej trójki (biała lista).
     os_type: Literal["WINDOWS", "LINUX", "MACOS"] = "WINDOWS"
     connection_mode: Literal["LOCAL", "SSH"] = "LOCAL"
     ssh_user: str | None = Field(default=None, max_length=64)
@@ -64,6 +65,10 @@ class HostUpdate(BaseModel):
     ssh_port: int | None = Field(default=None, ge=1, le=65535)
     is_active: bool | None = None
 
+    # Dekorator field_validator odpala własną funkcję Pythona, gdy proste Field i Literal nie wystarczają.
+    # classmethod sprawia, że metoda otrzymuje jako pierwszy argument samą klasę (cls) zamiast konkretnej instancji obiektu (self),
+    # dzięki czemu można ją wywołać bez tworzenia obiektu (dzięki niemu funkcja staje się metodą klasową).
+    # Dekoratory wykonują się od dołu do góry!
     @field_validator("ip_address")
     @classmethod
     def validate_ip_address(cls, value: str | None) -> str | None:
@@ -86,15 +91,103 @@ class HostResponse(BaseModel):
     is_active: bool
     created_at: datetime
 
-    # Umożliwia konwersję obiektu SQLAlchemy `Host` na JSON bez ręcznego przepisywania pól do słownika.
+    # Domyślnie Pydantic potrafi zamieniać na JSON zwykłe słowniki,
+    # natomiast nasze endpointy zwracają obiekty ORM SQLAlchemy, które przechowują dane w atrybutach,
+    # a nie pod kluczami słownika.
+    # from_attributes=True pozwala Pydanticowi odczytywać pola wprost z atrybutów obiektu ORM
+    # i automatycznie przefiltrować je do odpowiedzi JSON. Bez tego FastAPI rzuciłoby błąd 500
+    # przy zwrocie obiektu z bazy.
     model_config = ConfigDict(from_attributes=True)
 
 
 # =====================================================================
-# 2. TODO (Etap 1): Schematy Rejestru IP — IOCCreate, IOCUpdate, IOCResponse
+# 2. Schematy Rejestru Reputacji IP (IPRegistry / IoC)
 # =====================================================================
+
+class IOCCreate(BaseModel):
+    """Schemat wejściowy dodawania nowego adresu IP do rejestru (`POST /api/iocs`)."""
+
+    # Adres IP weryfikowany rygorystycznie w `validate_ip_address` — blokuje payloady typu "127.0.0.1 & whoami".
+    ip_address: str
+    # Zamknięta lista 3 dopuszczalnych statusów reputacji (inna wartość -> automatyczny błąd 422).
+    status: Literal["TRUSTED", "BANNED", "UNKNOWN"] = "UNKNOWN"
+    # Limit 255 znaków zgodny z definicją kolumny `IPRegistry.notes` w bazie SQLite.
+    notes: str | None = Field(default=None, max_length=255)
+
+    @field_validator("ip_address")
+    @classmethod
+    def validate_ip_address(cls, value: str) -> str:
+        """Waliduje i sprowadza adres IPv4/IPv6 do postaci kanonicznej (błąd -> HTTP 422)."""
+        return str(ipaddress.ip_address(value.strip()))
+
+
+class IOCUpdate(BaseModel):
+    """
+    Schemat częściowej aktualizacji wpisu IoC (`PUT /api/iocs/{ioc_id}`).
+    Sam adres `ip_address` jest niezmiennym identyfikatorem wpisu — edytujemy wyłącznie status i notatkę.
+    """
+
+    status: Literal["TRUSTED", "BANNED", "UNKNOWN"] | None = None
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class IOCResponse(BaseModel):
+    """Schemat wyjściowy wpisu z tabeli `ip_registry` zwracany przez endpointy `/api/iocs`."""
+
+    id: int
+    ip_address: str
+    status: str
+    notes: str | None
+    last_seen: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 # =====================================================================
-# 3. TODO (Etap 1): Schematy TelemetryResponse, LogFetchResponse, AlertResponse
+# 3. Schematy wyjściowe dla telemetrii, potoku ETL logów oraz alertów
 # =====================================================================
+
+class TelemetryResponse(BaseModel):
+    """
+    Bieżące metryki zasobów maszyny zwracane przez `GET /api/hosts/{host_id}/telemetry`.
+    Schemat nie jest powiązany z żadną tabelą ORM (dane odczytywane są na żądanie w czasie rzeczywistym).
+    """
+
+    host_id: int
+    hostname: str
+    os_type: str
+    connection_mode: str
+    cpu_percent: float
+    ram_percent: float
+    disk_percent: float
+    uptime: str
+    # Ocena kondycji względem progów `TELEMETRY_WARN_*` z `config.py` (lub `OFFLINE` dla nieaktywnej maszyny).
+    status: Literal["OK", "WARNING", "OFFLINE"]
+    checked_at: datetime
+
+
+class LogFetchResponse(BaseModel):
+    """Podsumowanie pojedynczego uruchomienia potoku ETL i korelacji (`POST /api/hosts/{host_id}/logs`)."""
+
+    host_id: int
+    fetched_records: int
+    # Nazwa zapisanego pliku `.parquet` w `backend/storage/` albo `None`, gdy nie było nowych zdarzeń.
+    archive_file: str | None = None
+    alerts_created: int
+
+
+class AlertResponse(BaseModel):
+    """Schemat wyjściowy incydentu z tabeli `alerts` zwracany przez `GET /api/alerts`."""
+
+    id: int
+    host_id: int
+    timestamp: datetime
+    alert_type: str
+    source_ip: str
+    target_user: str
+    severity: str
+    message: str
+    # Oryginalny tekst logu przekazywany do okna modalnego `<dialog id="rawLogDialog">` (w UI tylko `textContent`).
+    raw_log: str
+
+    model_config = ConfigDict(from_attributes=True)

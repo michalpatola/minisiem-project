@@ -3,6 +3,11 @@
  *
  * Wszystkie zapytania sieciowe do backendu FastAPI (`http://127.0.0.1:8000/api`) przechodzą
  * przez ten jeden moduł (wzorzec warstwy dostępu do danych — Data Access Layer).
+ * 
+ * Działa analogicznie do backend/app/routers, ale odpowiada za wysyłanie zapytań HTTP z frontendu,
+ * zamiast ich odbioru na backendzie.
+ * 
+ * Nie przejmujemy się tu w ogóle uprawnieniami użytkownika, bo je i tak zawsze sprawdza backend.
  *
  * Gotowe w starterze:
  * - Wrapper `request()` (token JWT w pamięci RAM modułu + obsługa ciasteczka `HttpOnly`
@@ -49,6 +54,8 @@ export function onUnauthorized(callback) {
 /**
  * Bazowy wrapper dla zapytań `Fetch API` z automatycznym doklejaniem tokena, ciasteczek,
  * nagłówka `Content-Type: application/json` oraz centralną obsługą błędów sieciowych i HTTP 401.
+ * W przeciwieństwie do Pythona, nie dopisuję się przed każdą funkcją @ request, tylko jawnie się
+ * go wywołuje zamiast wbudowanego fetch().
  */
 async function request(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
@@ -226,28 +233,54 @@ export const hostsApi = {
 };
 
 /**
- * TODO (Etap 1): Klient rejestru reputacji adresów IP (`/api/iocs`).
- * Wzoruj się na obiekcie `hostsApi` powyżej.
+ * Klient rejestru reputacji adresów IP (`/api/iocs` — Etap 1).
+ * Zaimplementowany analogicznie do `hostsApi`: korzysta z centralnego wrappera `request()`
+ * (automatyczny nagłówek Bearer + ciasteczko `HttpOnly`) oraz `encodeURIComponent` na ID.
  */
 export const iocsApi = {
+  /** Pobiera pełną listę wpisów z tabeli `ip_registry` (`GET /api/iocs`). */
   async getAll() {
-    // TODO (Etap 1): Wyślij żądanie GET /iocs przez `request("/iocs")` i zwróć tablicę JSON.
-    return [];
+    const res = await request("/iocs");
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się pobrać rejestru adresów IP."));
+    }
+    return await res.json();
   },
 
+  /** Dodaje nowy adres IP do rejestru (`POST /api/iocs`, wymaga roli `ADMIN`). */
   async create(iocData) {
-    // TODO (Etap 1): Wyślij żądanie POST /iocs z ciałem JSON i obsłuż błędy przez extractErrorMessage.
-    throw new Error("TODO (Etap 1): Uzupełnij metodę iocsApi.create() w pliku js/api.js.");
+    const res = await request("/iocs", {
+      method: "POST",
+      body: JSON.stringify(iocData),
+    });
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się dodać adresu IP do rejestru."));
+    }
+    return await res.json();
   },
 
+  /** Aktualizuje status lub notatkę wybranego wpisu IoC (`PUT /api/iocs/{iocId}`, wymaga roli `ADMIN`). */
   async update(iocId, iocData) {
-    // TODO (Etap 1): Wyślij żądanie PUT /iocs/{iocId} z ciałem JSON i obsłuż odpowiedź.
-    throw new Error("TODO (Etap 1): Uzupełnij metodę iocsApi.update() w pliku js/api.js.");
+    const res = await request("/iocs/" + encodeURIComponent(iocId), {
+      method: "PUT",
+      body: JSON.stringify(iocData),
+    });
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się zaktualizować wpisu IP."));
+    }
+    return await res.json();
   },
 
+  /** Usuwa wpis z rejestru IP (`DELETE /api/iocs/{iocId}`, 204 No Content, wymaga roli `ADMIN`). */
   async remove(iocId) {
-    // TODO (Etap 1): Wyślij żądanie DELETE /iocs/{iocId} i obsłuż błędy.
-    throw new Error("TODO (Etap 1): Uzupełnij metodę iocsApi.remove() w pliku js/api.js.");
+    const res = await request("/iocs/" + encodeURIComponent(iocId), {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się usunąć wpisu z rejestru IP."));
+    }
+    // Odpowiedź 204 No Content nie zawiera JSON-a, więc zwracamy `true`.
+    return true;
   },
 };
 

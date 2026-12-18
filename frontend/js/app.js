@@ -33,8 +33,34 @@ import { createEl, clearContainer } from "./dom.js";
 
 // Lokalna pamięć podręczna listy maszyn pobranej z API (przydaje się np. do mapowania `host_id` -> `hostname` w tabeli alertów).
 let cachedHosts = [];
+// Rola aktualnie zalogowanego operatora (`"ADMIN"` | `"ANALYST"` | `null`) — służy do kontroli widoczności zakładki Konfiguracja (RBAC w UI).
+let currentUserRole = null;
 // Przechowuje funkcję asynchroniczną do wykonania dopiero wtedy, gdy operator kliknie "Usuń" w `<dialog id="confirmDeleteDialog">`.
 let pendingDeleteAction = null;
+
+/**
+ * Formatuje znacznik czasu ISO-8601 z backendu na czytelny format `YYYY-MM-DD HH:MM:SS UTC`.
+ * Używane m.in. w kolumnie „Ostatnia zmiana” tabeli IoC oraz „Czas (UTC)” tabeli alertów.
+ */
+function formatUtcTimestamp(isoValue) {
+  if (!isoValue) return "—";
+  const parsed = new Date(isoValue);
+  if (Number.isNaN(parsed.getTime())) return String(isoValue);
+  // `toISOString()` zawsze zwraca czas w strefie UTC w formacie `YYYY-MM-DDTHH:MM:SS.sssZ`.
+  return parsed.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+}
+
+/** Mapuje status reputacji adresu IP (`TRUSTED` / `BANNED` / `UNKNOWN`) na klasę kolorystyczną z `siem.css`. */
+function getIocBadgeClass(status) {
+  switch (String(status || "").toUpperCase()) {
+    case "TRUSTED":
+      return "badge-trusted";
+    case "BANNED":
+      return "badge-banned";
+    default:
+      return "badge-unknown";
+  }
+}
 
 // =====================================================================
 // POMOCNICZE BANERY STATUSU I OKNO POTWIERDZENIA (<dialog>)
@@ -89,7 +115,11 @@ function setActiveView(viewName) {
   const navDashboard = document.querySelector("#navDashboard");
   const navConfig = document.querySelector("#navConfig");
 
-  if (viewName === "config") {
+  // Dodatkowa blokada po stronie UI (obrona w głąb — realną barierą zawsze jest `403` na backendzie):
+  // użytkownik bez roli `"ADMIN"` nie przełączy się na widok Konfiguracja.
+  const effectiveView = viewName === "config" && currentUserRole === "ADMIN" ? "config" : "dashboard";
+
+  if (effectiveView === "config") {
     viewDashboard?.classList.add("hidden");
     viewConfig?.classList.remove("hidden");
     navDashboard?.classList.remove("active");
@@ -316,9 +346,14 @@ function renderHostsAdminTable(hosts) {
 }
 
 // =====================================================================
-// TODO (Etap 1): Tabela oraz formularz Rejestru Reputacji IP (IoC)
+// Tabela oraz akcje Rejestru Reputacji IP / IoC (Etap 1)
 // =====================================================================
 
+/**
+ * Renderuje tabelę wpisów Rejestru Reputacji IP (`#iocListAdmin`) WYŁĄCZNIE przez `createEl` (`textContent`).
+ * Dla każdego wiersza umożliwia szybką zmianę statusu (`TRUSTED` / `BANNED` / `UNKNOWN`) przez `PUT /api/iocs/{id}`
+ * oraz usunięcie wpisu z potwierdzeniem w natywnym oknie `<dialog id="confirmDeleteDialog">`.
+ */
 function renderIocsAdminTable(iocs) {
   const tbody = document.querySelector("#iocListAdmin");
   if (!tbody) return;
@@ -340,10 +375,76 @@ function renderIocsAdminTable(iocs) {
     return;
   }
 
-  // TODO (Etap 1): Zbuduj wiersze tabeli `#iocListAdmin` wzorując się na `renderHostsAdminTable`:
-  // - wyświetl `ip_address`, odznakę `status` (`badge-trusted` / `badge-banned` / `badge-unknown`),
-  //   `notes` oraz czytelny znacznik `last_seen`,
-  // - dodaj akcje zmiany statusu (`iocsApi.update`) oraz usunięcia (`askDeleteConfirmation` + `iocsApi.remove`).
+  for (const ioc of iocs) {
+    // Lista rozwijana do szybkiej zmiany reputacji adresu IP jednym kliknięciem (`PUT /api/iocs/{id}`).
+    const statusSelect = createEl("select", {
+      className: "siem-btn",
+      attrs: { "aria-label": `Zmień status reputacji dla ${ioc.ip_address}` },
+      children: [
+        createEl("option", { text: "BANNED", attrs: { value: "BANNED" } }),
+        createEl("option", { text: "TRUSTED", attrs: { value: "TRUSTED" } }),
+        createEl("option", { text: "UNKNOWN", attrs: { value: "UNKNOWN" } }),
+      ],
+    });
+    statusSelect.value = ioc.status;
+
+    statusSelect.addEventListener("change", async () => {
+      const nextStatus = statusSelect.value;
+      showConfigStatus("");
+      try {
+        await iocsApi.update(ioc.id, { status: nextStatus });
+        showConfigStatus(`Zmieniono status adresu ${ioc.ip_address} na ${nextStatus}.`, "success");
+        await loadIocsAdmin();
+      } catch (err) {
+        showConfigStatus(err.message, "error");
+        // Przywrócenie poprzedniego stanu z backendu, gdyby zapis nie powiódł się (np. 403 / błąd sieci).
+        await loadIocsAdmin();
+      }
+    });
+
+    // Przycisk usunięcia wpisu otwierający wspólne okno potwierdzenia `<dialog id="confirmDeleteDialog">`.
+    const deleteBtn = createEl("button", {
+      className: ["siem-btn", "siem-btn-danger"],
+      text: "Usuń",
+      attrs: { type: "button" },
+    });
+    deleteBtn.addEventListener("click", () => {
+      askDeleteConfirmation(
+        `Czy na pewno chcesz usunąć adres IP "${ioc.ip_address}" (${ioc.status}) z rejestru reputacji?`,
+        async () => {
+          await iocsApi.remove(ioc.id);
+          showConfigStatus(`Usunięto adres IP ${ioc.ip_address} z rejestru.`, "success");
+          await loadIocsAdmin();
+        }
+      );
+    });
+
+    // Złożenie wiersza tabeli (5 kolumn odpowiadających nagłówkom w `#iocTableAdmin`).
+    const row = createEl("tr", {
+      children: [
+        createEl("td", { className: "siem-mono", text: ioc.ip_address }),
+        createEl("td", {
+          children: [
+            createEl("span", {
+              className: ["siem-badge", getIocBadgeClass(ioc.status)],
+              text: ioc.status,
+            }),
+          ],
+        }),
+        createEl("td", { text: ioc.notes || "—" }),
+        createEl("td", { className: "siem-mono", text: formatUtcTimestamp(ioc.last_seen) }),
+        createEl("td", {
+          children: [
+            createEl("div", {
+              className: "siem-host-actions",
+              children: [statusSelect, deleteBtn],
+            }),
+          ],
+        }),
+      ],
+    });
+    tbody.appendChild(row);
+  }
 }
 
 /** Pobiera bieżącą listę wpisów IoC z `/api/iocs` i odświeża tabelę `#iocListAdmin`. */
@@ -599,19 +700,29 @@ export function initApp() {
   });
 
   // Subskrypcje sesji (muszą być zarejestrowane przed wywołaniem `initAuth()` w `main.js`!):
-  // Po zalogowaniu ukrywamy ekran gościa, odkrywamy nawigację i pobieramy świeże dane z API.
+  // Po zalogowaniu ukrywamy ekran gościa, odkrywamy nawigację, egzekwujemy RBAC na `#navConfig`
+  // i pobieramy świeże dane z API.
   onLoginSuccess((user) => {
+    currentUserRole = user?.role || null;
     guestNotice?.classList.add("hidden");
     navTabs?.classList.remove("hidden");
-    // TODO (Etap 1 — RBAC w UI): Ukryj przycisk zakładki `#navConfig`
-    // klasą `.hidden`, jeżeli `user?.role !== "ADMIN"` (i odkryj go dla roli `"ADMIN"`).
+
+    // Kontrola widoczności RBAC w UI (Etap 1): zakładka Konfiguracja jest widoczna wyłącznie dla roli `ADMIN`.
+    // Uwaga: to udogodnienie UX — właściwą kontrolę dostępu egzekwuje backend kodami `403 Forbidden`.
+    const navConfigBtn = document.querySelector("#navConfig");
+    if (navConfigBtn) {
+      navConfigBtn.classList.toggle("hidden", currentUserRole !== "ADMIN");
+    }
+
     setActiveView("dashboard");
     refreshAllData();
   });
 
-  // Po wylogowaniu lub wygaśnięciu sesji chowamy widoki robocze i fizycznie czyścimy DOM.
+  // Po wylogowaniu lub wygaśnięciu sesji zerujemy rolę, chowamy widoki robocze i fizycznie czyścimy DOM.
   onLogoutSuccess(() => {
+    currentUserRole = null;
     navTabs?.classList.add("hidden");
+    document.querySelector("#navConfig")?.classList.add("hidden");
     document.querySelector("#viewDashboard")?.classList.add("hidden");
     document.querySelector("#viewConfig")?.classList.add("hidden");
     guestNotice?.classList.remove("hidden");
