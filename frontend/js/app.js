@@ -1,6 +1,10 @@
 /**
  * Główny moduł interfejsu użytkownika miniSIEM (`js/app.js`).
  *
+ * Odpowiada za stan warstwy prezentacji, renderowanie kart maszyn, tabel i okien `<dialog>`,
+ * obsługę formularzy oraz reakcję na zdarzenia logowania/wylogowania z `auth.js`.
+ * Całe budowanie DOM odbywa się WYŁĄCZNIE przez `createEl` / `textContent` / `clearContainer` (ochrona przed XSS).
+ *
  * Gotowe w starterze (Zero-Edit Boot + wzorzec referencyjny):
  * - Rejestracja callbacków sesji `HttpOnly` (`onLoginSuccess` / `onLogoutSuccess`), uruchamianych przez `main.js` / `auth.js`.
  * - Przełączanie widoków `#viewDashboard` / `#viewConfig` (`#navDashboard`, `#navConfig`).
@@ -27,13 +31,19 @@ import { hostsApi, iocsApi, logsApi } from "./api.js";
 import { onLoginSuccess, onLogoutSuccess } from "./auth.js";
 import { createEl, clearContainer } from "./dom.js";
 
+// Lokalna pamięć podręczna listy maszyn pobranej z API (przydaje się np. do mapowania `host_id` -> `hostname` w tabeli alertów).
 let cachedHosts = [];
+// Przechowuje funkcję asynchroniczną do wykonania dopiero wtedy, gdy operator kliknie "Usuń" w `<dialog id="confirmDeleteDialog">`.
 let pendingDeleteAction = null;
 
 // =====================================================================
 // POMOCNICZE BANERY STATUSU I OKNO POTWIERDZENIA (<dialog>)
 // =====================================================================
 
+/**
+ * Wyświetla lub ukrywa baner komunikatu (`#dashboardStatus` albo `#configStatus`).
+ * Pusty `message` czyści tekst i chowa baner klasą `.hidden`.
+ */
 function showBanner(selector, message, type = "info") {
   const banner = document.querySelector(selector);
   if (!banner) return;
@@ -43,6 +53,7 @@ function showBanner(selector, message, type = "info") {
     return;
   }
   banner.textContent = message;
+  // Warianty klasy `type`: `"info"` | `"success"` (zielona ramka) | `"error"` (czerwona ramka).
   banner.className = `siem-status-banner ${type}`;
 }
 
@@ -55,7 +66,8 @@ function showConfigStatus(message, type = "info") {
 }
 
 /**
- * Otwiera nieblokujące okno <dialog id="confirmDeleteDialog"> (zamiast zakazanego window.confirm).
+ * Otwiera nieblokujące, natywne okno `<dialog id="confirmDeleteDialog">` (zamiast zakazanego `window.confirm`).
+ * Zapisuje akcję `onConfirm` w zmiennej `pendingDeleteAction` — zostanie wywołana po kliknięciu `#confirmDeleteYesBtn`.
  */
 function askDeleteConfirmation(descriptionText, onConfirm) {
   const dialog = document.querySelector("#confirmDeleteDialog");
@@ -67,6 +79,10 @@ function askDeleteConfirmation(descriptionText, onConfirm) {
   dialog.showModal();
 }
 
+/**
+ * Przełącza aktywny widok SPA między Panelem monitoringu (`dashboard`) a Konfiguracją (`config`)
+ * oraz podświetla właściwą zakładkę klasą `.active`.
+ */
 function setActiveView(viewName) {
   const viewDashboard = document.querySelector("#viewDashboard");
   const viewConfig = document.querySelector("#viewConfig");
@@ -104,6 +120,10 @@ function initThemeToggle() {
 // WZORZEC GOTOWY: Karty oraz CRUD monitorowanych maszyn (Host)
 // =====================================================================
 
+/**
+ * Wypełnia listę rozwijaną `<select id="filterHost">` nad tabelą alertów aktualnymi maszynami z bazy,
+ * zachowując wcześniej wybrany filtr (`previousValue`), jeśli nadal istnieje.
+ */
 function populateHostFilter(hosts) {
   const selectEl = document.querySelector("#filterHost");
   if (!selectEl) return;
@@ -123,6 +143,10 @@ function populateHostFilter(hosts) {
   selectEl.value = previousValue;
 }
 
+/**
+ * Renderuje karty wszystkich monitorowanych maszyn w `#hostsContainer` oraz aktualizuje kafelek KPI `#kpiHostsCount`.
+ * Wzorzec bezpiecznego budowania złożonych komponentów przez `createEl` (zero `innerHTML`).
+ */
 function renderHostsCards(hosts) {
   const container = document.querySelector("#hostsContainer");
   const kpiHosts = document.querySelector("#kpiHostsCount");
@@ -144,6 +168,7 @@ function renderHostsCards(hosts) {
   }
 
   for (const host of hosts) {
+    // Ramka telemetrii konkretnej maszyny — przekazywana dalej do `handleFetchTelemetry`, żeby ją zaktualizować.
     const telemetryBox = createEl("div", {
       className: "siem-telemetry-box",
       attrs: { id: `telemetry-host-${host.id}` },
@@ -156,6 +181,7 @@ function renderHostsCards(hosts) {
       ],
     });
 
+    // Przycisk odczytu telemetrii na żywo (`GET /api/hosts/{id}/telemetry`).
     const btnTelemetry = createEl("button", {
       className: "siem-btn",
       text: "Odśwież metryki",
@@ -163,6 +189,7 @@ function renderHostsCards(hosts) {
     });
     btnTelemetry.addEventListener("click", () => handleFetchTelemetry(host, telemetryBox));
 
+    // Przycisk wyzwalający 6-krokowy potok pobierania logów, Parquet i korelacji (`POST /api/hosts/{id}/logs`).
     const btnLogs = createEl("button", {
       className: ["siem-btn", "siem-btn-primary"],
       text: "Pobierz i analizuj logi",
@@ -170,6 +197,7 @@ function renderHostsCards(hosts) {
     });
     btnLogs.addEventListener("click", () => handleCollectLogs(host));
 
+    // Złożenie całej karty `<article>` z nagłówkiem, odznaką aktywności, ramką telemetrii i przyciskami.
     const card = createEl("article", {
       className: ["siem-card", "siem-host-card"],
       children: [
@@ -203,6 +231,7 @@ function renderHostsCards(hosts) {
   }
 }
 
+/** Wypełnia pola formularza w `<dialog id="hostEditDialog">` bieżącymi danymi wybranej maszyny i otwiera modal. */
 function openHostEditModal(host) {
   const dialog = document.querySelector("#hostEditDialog");
   if (!dialog) return;
@@ -219,6 +248,10 @@ function openHostEditModal(host) {
   dialog.showModal();
 }
 
+/**
+ * Renderuje tabelę administracyjną maszyn w zakładce Konfiguracja (`#hostsListAdmin`)
+ * z przyciskami "Edytuj" (otwiera `<dialog>`) i "Usuń" (otwiera potwierdzenie `<dialog>`).
+ */
 function renderHostsAdminTable(hosts) {
   const tbody = document.querySelector("#hostsListAdmin");
   if (!tbody) return;
@@ -313,6 +346,7 @@ function renderIocsAdminTable(iocs) {
   // - dodaj akcje zmiany statusu (`iocsApi.update`) oraz usunięcia (`askDeleteConfirmation` + `iocsApi.remove`).
 }
 
+/** Pobiera bieżącą listę wpisów IoC z `/api/iocs` i odświeża tabelę `#iocListAdmin`. */
 async function loadIocsAdmin() {
   try {
     const iocs = await iocsApi.getAll();
@@ -326,6 +360,7 @@ async function loadIocsAdmin() {
 // TODO (Etap 2 i Etap 5): Telemetria, potok logów, tabela alertów i modal raw_log
 // =====================================================================
 
+/** Wywoływane po kliknięciu "Odśwież metryki" na karcie konkretnej maszyny. */
 async function handleFetchTelemetry(host, telemetryBox) {
   showDashboardStatus("");
   try {
@@ -338,6 +373,7 @@ async function handleFetchTelemetry(host, telemetryBox) {
   }
 }
 
+/** Wywoływane po kliknięciu "Pobierz i analizuj logi" na karcie konkretnej maszyny. */
 async function handleCollectLogs(host) {
   showDashboardStatus(`Pobieranie i analiza logów z maszyny ${host.hostname}...`, "info");
   try {
@@ -350,11 +386,13 @@ async function handleCollectLogs(host) {
   }
 }
 
+/** Otwiera okno modalne `<dialog id="rawLogDialog">` z metadanymi alertu i oryginalnym tekstem `raw_log`. */
 function openRawLogModal(alertItem) {
   // TODO (Etap 5 — OWASP A05:2025): Wypełnij `#rawLogMeta` i `#rawLogContent`
   // używając WYŁĄCZNIE właściwości `textContent` (zakaz `innerHTML`!) i otwórz `<dialog id="rawLogDialog">`.
 }
 
+/** Renderuje wiersze tabeli `#alertsBody` oraz aktualizuje liczniki KPI alertów. */
 function renderAlertsTable(alerts) {
   const tbody = document.querySelector("#alertsBody");
   if (!tbody) return;
@@ -386,6 +424,7 @@ function renderAlertsTable(alerts) {
   //    oraz przycisk "Pokaż log" otwierający `openRawLogModal(alertItem)`.
 }
 
+/** Odczytuje wybrane filtry (`#filterSeverity`, `#filterHost`), pobiera alerty z API i odświeża tabelę. */
 async function loadAlerts() {
   const severity = document.querySelector("#filterSeverity")?.value || "";
   const hostId = document.querySelector("#filterHost")?.value || "";
@@ -397,6 +436,11 @@ async function loadAlerts() {
   }
 }
 
+/**
+ * Pełne odświeżenie danych po zalogowaniu lub modyfikacji hostów.
+ * Najpierw pobiera maszyny (potrzebne do `cachedHosts` i filtrów),
+ * a następnie równolegle (`Promise.all`) pobiera alerty oraz rejestr IoC.
+ */
 async function refreshAllData() {
   showDashboardStatus("");
   try {
@@ -410,6 +454,10 @@ async function refreshAllData() {
   }
 }
 
+/**
+ * Fizycznie usuwa dane operacyjne z drzewa DOM po wylogowaniu użytkownika (higiena sesji),
+ * aby na współdzielonym stanowisku nie dało się podejrzeć starych alertów ani IP w DevTools po wylogowaniu.
+ */
 function clearSensitiveDOM() {
   cachedHosts = [];
   // TODO (Etap 5 — Higiena sesji po wylogowaniu):
@@ -422,12 +470,13 @@ function clearSensitiveDOM() {
 }
 
 // =====================================================================
-// INICJALIZACJA APLIKACJI
+// INICJALIZACJA APLIKACJI (wywoływana raz z `js/main.js` przed `initAuth()`)
 // =====================================================================
 
 export function initApp() {
   initThemeToggle();
 
+  // Pobranie referencji do głównych kontenerów, formularzy i modali w `index.html`.
   const navTabs = document.querySelector("#siemNavTabs");
   const guestNotice = document.querySelector("#guestNotice");
   const hostForm = document.querySelector("#hostForm");
@@ -436,23 +485,27 @@ export function initApp() {
   const confirmDialog = document.querySelector("#confirmDeleteDialog");
   const iocForm = document.querySelector("#iocForm");
 
+  // Przycisk "Przejdź do logowania" na ekranie powitalnym deleguje kliknięcie do `#loginBtn` z `auth.js`.
   document.querySelector("#guestLoginBtn")?.addEventListener("click", () => {
     document.querySelector("#loginBtn")?.click();
   });
 
+  // Przełączanie zakładek Monitoring / Konfiguracja.
   document.querySelector("#navDashboard")?.addEventListener("click", () => setActiveView("dashboard"));
   document.querySelector("#navConfig")?.addEventListener("click", () => setActiveView("config"));
 
+  // Odświeżanie danych oraz natychmiastowa reakcja na zmianę filtrów alertów.
   document.querySelector("#refreshHostsBtn")?.addEventListener("click", refreshAllData);
   document.querySelector("#refreshAlertsBtn")?.addEventListener("click", loadAlerts);
   document.querySelector("#filterSeverity")?.addEventListener("change", loadAlerts);
   document.querySelector("#filterHost")?.addEventListener("change", loadAlerts);
 
+  // Zamknięcie okna podglądu surowego wpisu logu (`raw_log`).
   document.querySelector("#closeRawLogBtn")?.addEventListener("click", () => {
     document.querySelector("#rawLogDialog")?.close();
   });
 
-  // WZORZEC GOTOWY: Dodawanie maszyny
+  // WZORZEC GOTOWY: Obsługa formularza dodawania nowej maszyny (`POST /api/hosts`).
   hostForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     showConfigStatus("");
@@ -478,7 +531,7 @@ export function initApp() {
     }
   });
 
-  // WZORZEC GOTOWY: Zapis edycji maszyny w oknie <dialog>
+  // WZORZEC GOTOWY: Zapis edycji istniejącej maszyny z modala `<dialog>` (`PUT /api/hosts/{id}`).
   hostEditForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     showConfigStatus("");
@@ -508,7 +561,7 @@ export function initApp() {
     hostEditDialog?.close();
   });
 
-  // Obsługa modalnego potwierdzenia usunięcia
+  // Obsługa przycisków "Usuń" / "Anuluj" w wspólnym modalu potwierdzenia `<dialog id="confirmDeleteDialog">`.
   document.querySelector("#confirmDeleteYesBtn")?.addEventListener("click", async () => {
     confirmDialog?.close();
     if (typeof pendingDeleteAction === "function") {
@@ -527,7 +580,7 @@ export function initApp() {
     confirmDialog?.close();
   });
 
-  // GOTOWE: Obsługa formularza dodawania adresu IP do rejestru (#iocForm — wymaga implementacji iocsApi.create w Etapie 1)
+  // GOTOWE: Obsługa formularza dodawania adresu IP do rejestru (`#iocForm` -> wymaga implementacji `iocsApi.create` w Etapie 1).
   iocForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     showConfigStatus("");
@@ -545,7 +598,8 @@ export function initApp() {
     }
   });
 
-  // Subskrypcje sesji (muszą być zarejestrowane przed wywołaniem initAuth() w main.js!)
+  // Subskrypcje sesji (muszą być zarejestrowane przed wywołaniem `initAuth()` w `main.js`!):
+  // Po zalogowaniu ukrywamy ekran gościa, odkrywamy nawigację i pobieramy świeże dane z API.
   onLoginSuccess((user) => {
     guestNotice?.classList.add("hidden");
     navTabs?.classList.remove("hidden");
@@ -555,6 +609,7 @@ export function initApp() {
     refreshAllData();
   });
 
+  // Po wylogowaniu lub wygaśnięciu sesji chowamy widoki robocze i fizycznie czyścimy DOM.
   onLogoutSuccess(() => {
     navTabs?.classList.add("hidden");
     document.querySelector("#viewDashboard")?.classList.add("hidden");

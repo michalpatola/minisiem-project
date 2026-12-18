@@ -1,38 +1,42 @@
 /**
- * Moduł uwierzytelniania i obsługi sesji (auth.js).
+ * Moduł uwierzytelniania i obsługi sesji (`js/auth.js`).
  * Zgodny ze standardem i wzorcami z Wykładu 3 (ToDoWithBackend).
- * 
+ *
  * Zagadnienia inżynierskie i cyberbezpieczeństwo:
  * 1. Przechowywanie tokena w pamięci RAM (In-Memory Token Storage):
- *    - Token JWT trzymany jest wyłącznie w zmiennej modułu w pamięci operacyjnej (ochrona przed XSS).
- * 2. Automatyczne przywracanie sesji (HttpOnly Cookie):
- *    - Zapytania z credentials: "include" pozwalają na automatyczną weryfikację tożsamości po F5.
- * 3. Prosty kontrakt DOM paska nawigacji:
- *    - #loginBtn       - przycisk otwierający okno logowania
- *    - #userInfo       - kontener profilu użytkownika (widoczny po zalogowaniu)
- *    - #loggedUsername - element wyświetlający nazwę zalogowanego użytkownika
- *    - #logoutBtn      - przycisk wylogowania
- * 4. Subskrypcje zdarzeń tożsamości (Wzorzec z wykładu):
- *    - Moduł eksportuje onLoginSuccess oraz onLogoutSuccess, aby moduł aplikacji (`app.js`)
- *      mógł reagować na zmianę tożsamości po zalogowaniu lub wylogowaniu.
+ *    - Token JWT trzymany jest wyłącznie w zmiennej modułu `api.js` w pamięci operacyjnej (ochrona przed XSS).
+ * 2. Automatyczne przywracanie sesji (`HttpOnly` Cookie):
+ *    - Zapytania z `credentials: "include"` pozwalają na automatyczną weryfikację tożsamości po F5 (`checkSession`).
+ * 3. Prosty kontrakt DOM paska nawigacji (w `index.html`):
+ *    - `#loginBtn`       - przycisk otwierający okno logowania
+ *    - `#userInfo`       - kontener profilu użytkownika (widoczny po zalogowaniu)
+ *    - `#loggedUsername` - element wyświetlający nazwę zalogowanego użytkownika
+ *    - `#logoutBtn`      - przycisk wylogowania
+ * 4. Subskrypcje zdarzeń tożsamości (wzorzec Observer / callback):
+ *    - Moduł eksportuje `onLoginSuccess` oraz `onLogoutSuccess`, aby `app.js`
+ *      mógł odblokowywać widoki po zalogowaniu i czyścić wrażliwe dane po wylogowaniu.
  */
 
 import { authApi, setToken, onUnauthorized } from "./api.js";
 
-// Rejestry słuchaczy zdarzeń uwierzytelniania (dokładnie jak w projekcie z wykładu)
+// Rejestry funkcji zwrotnych (callbacków) ustawiane przez `app.js` w `initApp()`.
 let loginSuccessCallback = null;
 let logoutSuccessCallback = null;
 
+/** Rejestruje funkcję wywoływaną po udanym zalogowaniu lub odtworzeniu sesji (przekazuje obiekt `user`). */
 export function onLoginSuccess(callback) {
   loginSuccessCallback = callback;
 }
 
+/** Rejestruje funkcję wywoływaną po wylogowaniu lub wygaśnięciu sesji (HTTP 401). */
 export function onLogoutSuccess(callback) {
   logoutSuccessCallback = callback;
 }
 
 /**
- * Automatyczne wstrzyknięcie okna modalnego HTML5 <dialog>, jeśli brak w pliku HTML.
+ * Automatyczne wstrzyknięcie okna modalnego HTML5 `<dialog id="authDialog">`, jeśli brak go w `index.html`.
+ * Uwaga: szablon zawiera wyłącznie statyczny kod HTML autora (zero danych od użytkownika),
+ * dlatego jednorazowe `insertAdjacentHTML` w tym gotowym module startowym jest bezpieczne.
  */
 function ensureModalExists() {
   if (document.querySelector("#authDialog")) return;
@@ -70,7 +74,7 @@ function ensureModalExists() {
 }
 
 /**
- * Aktualizacja paska tożsamości użytkownika w nawigacji.
+ * Aktualizacja paska tożsamości użytkownika w nawigacji (`Zaloguj` <-> `Operator: admin [Wyloguj]`).
  */
 function updateSessionUI(user) {
   const loggedUsername = document.querySelector("#loggedUsername");
@@ -78,6 +82,7 @@ function updateSessionUI(user) {
   const loginBtn = document.querySelector("#loginBtn");
 
   if (user) {
+    // Bezpieczne wpisanie loginu przez `textContent` (ochrona przed XSS).
     if (loggedUsername) loggedUsername.textContent = user.username;
     if (userInfo) userInfo.classList.remove("hidden");
     if (loginBtn) loginBtn.classList.add("hidden");
@@ -89,7 +94,8 @@ function updateSessionUI(user) {
 }
 
 /**
- * Wewnętrzna obsługa wylogowania użytkownika.
+ * Wewnętrzna obsługa wylogowania: wysyła `POST /api/auth/logout`, aktualizuje pasek
+ * i odpala `logoutSuccessCallback()` (w `app.js` czyści to dane wrażliwe z DOM!).
  */
 async function handleLogout() {
   await authApi.logout();
@@ -101,7 +107,8 @@ async function handleLogout() {
 }
 
 /**
- * Wewnętrzne sprawdzenie aktywnej sesji HttpOnly po załadowaniu strony (F5).
+ * Wewnętrzne sprawdzenie aktywnej sesji `HttpOnly` po załadowaniu lub odświeżeniu strony (F5).
+ * Przeglądarka automatycznie dołącza ciasteczko `access_token` do żądania `GET /api/auth/me`.
  */
 async function checkSession() {
   try {
@@ -114,19 +121,20 @@ async function checkSession() {
       return;
     }
   } catch {
-    // Brak aktywnej sesji lub serwer wyłączony
+    // Brak aktywnej sesji lub serwer wyłączony -> przechodzimy do stanu niezalogowanego.
   }
   updateSessionUI(null);
 }
 
 /**
  * Główna funkcja inicjalizująca moduł uwierzytelniania.
- * Wywoływana w `main.js` bezargumentowo: `initAuth();`
+ * Wywoływana w `main.js` bezargumentowo: `initAuth();` (po wcześniejszym `initApp()`).
  */
 export function initAuth() {
-  // Gwarancja obecności modala w drzewie DOM
+  // 1. Gwarancja obecności modala `#authDialog` w drzewie DOM.
   ensureModalExists();
 
+  // Pobranie referencji do elementów wewnątrz okna logowania/rejestracji.
   const authDialog = document.querySelector("#authDialog");
   const authTitle = document.querySelector("#authTitle");
   const authMessage = document.querySelector("#authMessage");
@@ -137,6 +145,7 @@ export function initAuth() {
   const authSwitchBtn = document.querySelector("#authSwitchBtn");
   const authCloseBtn = document.querySelector("#authCloseBtn");
 
+  // Stan formularza: `true` = tryb logowania, `false` = tryb rejestracji nowego konta.
   let isLoginMode = true;
 
   function showMessage(text, type = "error") {
@@ -155,6 +164,7 @@ export function initAuth() {
     if (authPassword) authPassword.classList.remove("error-field");
   }
 
+  /** Przełącza teksty w modalu między trybem logowania a rejestracji. */
   function setMode(loginMode) {
     isLoginMode = loginMode;
     clearMessage();
@@ -175,6 +185,7 @@ export function initAuth() {
     setMode(true);
     clearMessage();
     if (authForm) authForm.reset();
+    // `showModal()` otwiera okno `<dialog>` na warstwie top-layer z przyciemnionym tłem i obsługą klawisza Esc.
     if (authDialog && typeof authDialog.showModal === "function") {
       authDialog.showModal();
     }
@@ -187,7 +198,7 @@ export function initAuth() {
     clearMessage();
   }
 
-  // Obsługa przycisków wewnątrz okna dialogowego
+  // Obsługa przycisków zamknięcia (`×`) i przełącznika trybu wewnątrz okna dialogowego.
   if (authCloseBtn) {
     authCloseBtn.addEventListener("click", closeDialog);
   }
@@ -196,7 +207,7 @@ export function initAuth() {
     authSwitchBtn.addEventListener("click", () => setMode(!isLoginMode));
   }
 
-  // Obsługa przycisków paska nawigacji (logowanie / wylogowanie)
+  // Delegacja zdarzeń na `document` dla przycisków paska nawigacji (`#loginBtn` / `#logoutBtn`).
   document.addEventListener("click", (e) => {
     if (e.target.closest("#loginBtn")) {
       openDialog();
@@ -205,15 +216,16 @@ export function initAuth() {
     }
   });
 
-  // Obsługa wysłania formularza (Logowanie / Rejestracja)
+  // Obsługa wysłania formularza (Logowanie lub Rejestracja).
   if (authForm) {
     authForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
+      e.preventDefault();  // Zatrzymuje domyślne przeładowanie strony przez formularz HTML
       clearMessage();
 
       const username = authUsername?.value.trim() || "";
       const password = authPassword?.value || "";
 
+      // Wstępna walidacja po stronie klienta (dla wygody UX — serwer i tak powtarza ją w Pydantic `UserCreate`!).
       if (username.length < 3) {
         showMessage("Login musi zawierać co najmniej 3 znaki.", "error");
         authUsername?.classList.add("error-field");
@@ -227,20 +239,21 @@ export function initAuth() {
 
       try {
         if (isLoginMode) {
-          // 1. Logowanie -> pobranie tokena JWT do pamięci API
+          // 1. Logowanie -> zapis tokena JWT do pamięci RAM w `api.js` (+ serwer ustawia cookie HttpOnly).
           const tokenData = await authApi.login(username, password);
           setToken(tokenData.access_token);
 
-          // 2. Pobranie danych profilu zalogowanego użytkownika
+          // 2. Pobranie danych profilu zalogowanego użytkownika (w tym pola `role` dla RBAC).
           const user = await authApi.getMe();
           updateSessionUI(user);
           closeDialog();
 
+          // 3. Powiadomienie `app.js`, żeby pokazać panel i załadować dane z API.
           if (typeof loginSuccessCallback === "function") {
             loginSuccessCallback(user);
           }
         } else {
-          // Rejestracja nowego konta
+          // Rejestracja nowego konta -> po sukcesie przełączamy na ekran logowania z wpisanym loginem.
           await authApi.register(username, password);
           showMessage("Konto zostało pomyślnie utworzone! Możesz się teraz zalogować.", "success");
           setMode(true);
@@ -253,7 +266,7 @@ export function initAuth() {
     });
   }
 
-  // Globalny nasłuch wygaśnięcia sesji (HTTP 401 z backendu)
+  // Globalny nasłuch wygaśnięcia sesji (wyzwalany z `api.js`, gdy backend odpowie HTTP 401).
   onUnauthorized(() => {
     updateSessionUI(null);
     if (typeof logoutSuccessCallback === "function") {
@@ -261,6 +274,6 @@ export function initAuth() {
     }
   });
 
-  // Weryfikacja aktywnej sesji HttpOnly po odświeżeniu witryny (F5)
+  // Weryfikacja aktywnej sesji `HttpOnly` od razu po załadowaniu/odświeżeniu witryny (F5).
   checkSession();
 }

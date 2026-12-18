@@ -1,6 +1,13 @@
 """
 Główny router domenowy systemu miniSIEM (`app/routers/siem.py`).
 
+Łączy wszystkie zasoby biznesowe aplikacji pod wspólnym prefiksem `/api`:
+- `/api/hosts*` — CRUD monitorowanych maszyn (gotowy wzorzec referencyjny z RBAC),
+- `/api/iocs*` — CRUD Rejestru Reputacji IP (do implementacji w Etapie 1),
+- `/api/hosts/{host_id}/telemetry` — bieżące metryki zasobów (Etap 2),
+- `/api/hosts/{host_id}/logs` — 6-krokowy potok pobierania, Parquet i korelacji (Etapy 3–4),
+- `/api/alerts` — odczyt i filtrowanie alertów bezpieczeństwa (Etap 4).
+
 Kontrakty tras, schematów wejścia/wyjścia, kodów HTTP oraz autoryzacji znajdują się
 w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.4 oraz Etapy 1–4).
 """
@@ -13,15 +20,18 @@ from app.models.siem import Host
 from app.models.user import User
 from app.schemas.siem import HostCreate, HostResponse, HostUpdate
 
+# Prefiks `/api` jest automatycznie doklejany przed każdą trasą w tym pliku (np. `/hosts` -> `/api/hosts`).
 router = APIRouter(prefix="/api")
 
 
 # =====================================================================
 # 1. WZORZEC GOTOWY: Zarządzanie monitorowanymi maszynami (/api/hosts)
-#    Zwróć uwagę na kontrolę dostępu (wzorzec z Wykładu 03):
-#    - każda trasa wymaga aktywnej sesji: Depends(get_current_user) -> 401
-#    - operacje POST / PUT / DELETE dodatkowo weryfikują rolę:
-#      if current_user.role != "ADMIN": raise HTTPException(403, ...)
+#    Zwróć uwagę na kontrolę dostępu (wzorzec z Wykładu 03 — OWASP A01):
+#    - każda trasa wymaga aktywnej sesji: Depends(get_current_user) -> 401 Unauthorized (brak sesji),
+#    - operacje POST / PUT / DELETE dodatkowo weryfikują rolę NA SAMYM POCZĄTKU funkcji
+#      (PRZED wyszukaniem obiektu w bazie!):
+#      if current_user.role != "ADMIN": raise HTTPException(403, ...) -> 403 Forbidden (brak uprawnień).
+#    Dlaczego przed szukaniem w bazie? Żeby konto ANALYST nie mogło zgadywać istniejących ID (404 vs 403).
 #    Zastosuj ten sam wzorzec w pozostałych endpointach poniżej!
 # =====================================================================
 
@@ -34,9 +44,12 @@ router = APIRouter(prefix="/api")
 )
 def list_hosts(
     db: Session = Depends(get_db),
+    # Wymagamy zalogowania (ADMIN lub ANALYST — obie role mogą podglądać maszyny).
     current_user: User = Depends(get_current_user),
 ) -> list[Host]:
+    # Budujemy zapytanie SQLAlchemy 2.0: `SELECT * FROM hosts ORDER BY id ASC`.
     stmt = select(Host).order_by(Host.id.asc())
+    # `db.scalars(stmt).all()` zwraca obiekty ORM `Host`, które FastAPI serializuje wg `HostResponse`.
     return list(db.scalars(stmt).all())
 
 
@@ -48,16 +61,18 @@ def list_hosts(
     summary="Dodanie nowej maszyny do monitorowania",
 )
 def create_host(
-    payload: HostCreate,
+    payload: HostCreate,  # FastAPI automatycznie waliduje JSON wg schematu `HostCreate` (błąd -> HTTP 422)
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Host:
+    # 1. Weryfikacja uprawnień RBAC (BFLA — Broken Function Level Authorization): tylko ADMIN może dodawać maszyny.
     if current_user.role != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Brak uprawnień administratora (wymagana rola ADMIN).",
         )
 
+    # 2. Sprawdzenie duplikatu — blokujemy dodanie dokładnie tej samej kombinacji IP + port + tryb połączenia.
     duplicate_stmt = select(Host).where(
         Host.ip_address == payload.ip_address,
         Host.ssh_port == payload.ssh_port,
@@ -69,6 +84,7 @@ def create_host(
             detail="Maszyna o podanym adresie IP, porcie i trybie połączenia już istnieje.",
         )
 
+    # 3. Utworzenie nowego rekordu ORM ze znormalizowanymi wartościami tekstowymi.
     host = Host(
         hostname=payload.hostname.strip(),
         ip_address=payload.ip_address.strip(),
@@ -78,9 +94,9 @@ def create_host(
         ssh_port=payload.ssh_port,
         is_active=payload.is_active,
     )
-    db.add(host)
-    db.commit()
-    db.refresh(host)
+    db.add(host)       # Dodanie do sesji (przygotowanie INSERT)
+    db.commit()        # Zapis transakcji w SQLite
+    db.refresh(host)   # Odczyt wygenerowanych pól (`id`, `created_at`) z bazy
     return host
 
 
@@ -92,17 +108,19 @@ def create_host(
     summary="Aktualizacja parametrów monitorowanej maszyny",
 )
 def update_host(
-    host_id: int,
-    payload: HostUpdate,
+    host_id: int,         # Parametr ścieżki URL (FastAPI konwertuje go na int)
+    payload: HostUpdate,  # Wszystkie pola opcjonalne — aktualizujemy tylko te przekazane (nie-None)
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Host:
+    # 1. Najpierw kontrola roli ADMIN (403 Forbidden), dopiero potem zapytanie do bazy.
     if current_user.role != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Brak uprawnień administratora (wymagana rola ADMIN).",
         )
 
+    # 2. Pobranie maszyny po kluczu głównym (`db.get` to najszybszy sposób wyszukiwania po PK w SQLAlchemy 2.0).
     host = db.get(Host, host_id)
     if not host:
         raise HTTPException(
@@ -110,6 +128,7 @@ def update_host(
             detail=f"Nie znaleziono maszyny o ID={host_id}.",
         )
 
+    # 3. Częściowa aktualizacja: zmieniamy tylko pola rzeczywiście przesłane w JSON.
     if payload.hostname is not None:
         host.hostname = payload.hostname.strip()
     if payload.ip_address is not None:
@@ -119,6 +138,7 @@ def update_host(
     if payload.connection_mode is not None:
         host.connection_mode = payload.connection_mode.upper()
     if payload.ssh_user is not None:
+        # Jeśli wysłano pusty napis "", zamieniamy go na None (brak nadpisania `SSH_DEFAULT_USER`).
         host.ssh_user = payload.ssh_user.strip() or None
     if payload.ssh_port is not None:
         host.ssh_port = payload.ssh_port
@@ -132,7 +152,7 @@ def update_host(
 
 @router.delete(
     "/hosts/{host_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
+    status_code=status.HTTP_204_NO_CONTENT,  # Standard REST dla DELETE bez treści w body odpowiedzi
     tags=["Hosts"],
     summary="Usunięcie maszyny wraz z powiązanymi źródłami, archiwami i alertami",
 )
@@ -141,12 +161,14 @@ def delete_host(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Response:
+    # 1. Kontrola roli ADMIN przed sprawdzeniem, czy zasób istnieje.
     if current_user.role != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Brak uprawnień administratora (wymagana rola ADMIN).",
         )
 
+    # 2. Odszukanie rekordu maszyny.
     host = db.get(Host, host_id)
     if not host:
         raise HTTPException(
@@ -154,8 +176,11 @@ def delete_host(
             detail=f"Nie znaleziono maszyny o ID={host_id}.",
         )
 
+    # 3. Usunięcie maszyny — dzięki kaskadom (Etap 1) i `PRAGMA foreign_keys=ON` automatycznie
+    #    zostaną usunięte też jej `LogSource`, `LogArchive` oraz `Alert`.
     db.delete(host)
     db.commit()
+    # Zwracamy pusty obiekt `Response` ze statusem 204 (FastAPI wymaga braku body przy 204).
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -178,6 +203,7 @@ def list_iocs(
     # TODO (Etap 1 — RBAC): wymuś aktywną sesję przez Depends(get_current_user)
 ):
     # TODO (Etap 1): Zwróć listę wpisów rejestru IP posortowaną malejąco wg czasu ostatniej aktywności (`IOCResponse`).
+    # Zapis `_ = db` w zaślepkach startera celowo „konsumuje” nieużywany parametr, żeby nie ostrzegały lintery.
     _ = db
     return []
 
@@ -309,6 +335,8 @@ def collect_and_analyze_logs(
     summary="Pobranie listy alertów bezpieczeństwa z opcjonalnym filtrowaniem",
 )
 def list_alerts(
+    # Parametry query stringu w URL: np. `/api/alerts?severity=CRITICAL&host_id=2`.
+    # Domyślne `None` oznacza brak filtrowania po danym polu.
     severity: str | None = Query(default=None, description="Filtr poziomu: INFO, WARNING lub CRITICAL"),
     host_id: int | None = Query(default=None, description="Filtr identyfikatora maszyny"),
     db: Session = Depends(get_db),
