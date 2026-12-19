@@ -8,7 +8,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>miniSIEM — System monitorowania zdarzeń bezpieczeństwa</title>
 
-  <!-- TODO (Etap 1 — OWASP A02/A05:2025): Wstaw tutaj meta-tag Content-Security-Policy (script-src 'self') zgodnie ze specyfikacją -->
+  <!-- Polityka Content-Security-Policy (OWASP A02/A05:2025 — obrona w głąb przed XSS):
+       - `default-src 'self'`: domyślnie dopuszcza zasoby tylko z własnego pochodzenia,
+       - `script-src 'self'`: blokuje skrypty zewnętrzne, inline `<script>` oraz atrybuty typu `onerror=...`,
+       - `style-src 'self' 'unsafe-inline'`: dopuszcza arkusze lokalne i drobne style dynamiczne w `auth.js`,
+       - `img-src 'self' data:`: lokalne obrazy i URI typu `data:`,
+       - `connect-src`: zezwala na zapytania Fetch API wyłącznie do naszego backendu FastAPI na porcie 8000. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:8000 http://localhost:8000;">
 
   <!-- Kolejność arkuszy CSS ma znaczenie:
        1. `style.css` definiuje bazę i zmienne kolorów (`:root` i `body.dark` — w Etapie 5),
