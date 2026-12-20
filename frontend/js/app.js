@@ -33,32 +33,54 @@ import { createEl, clearContainer } from "./dom.js";
 
 // Lokalna pamięć podręczna listy maszyn pobranej z API (przydaje się np. do mapowania `host_id` -> `hostname` w tabeli alertów).
 let cachedHosts = [];
+// Pamięć podręczna ostatnich odczytów telemetrii (`host.id` -> dane z `/telemetry`),
+// dzięki której przełączanie zakładek Monitoring <-> Konfiguracja odświeża listę maszyn bez kasowania już pobranych metryk.
+const telemetryCache = new Map();
 // Rola aktualnie zalogowanego operatora (`"ADMIN"` | `"ANALYST"` | `null`) — służy do kontroli widoczności zakładki Konfiguracja (RBAC w UI).
 let currentUserRole = null;
 // Przechowuje funkcję asynchroniczną do wykonania dopiero wtedy, gdy operator kliknie "Usuń" w `<dialog id="confirmDeleteDialog">`.
 let pendingDeleteAction = null;
 
 /**
- * Formatuje znacznik czasu ISO-8601 z backendu na czytelny format `YYYY-MM-DD HH:MM:SS UTC`.
- * Używane m.in. w kolumnie „Ostatnia zmiana” tabeli IoC oraz „Czas (UTC)” tabeli alertów.
+ * Formatuje znacznik czasu ISO-8601 z backendu (np. `"2026-12-20T18:15:02.123456+00:00"`)
+ * na czytelny format `YYYY-MM-DD HH:MM:SS UTC`.
+ * Używane w kolumnie „Ostatnia zmiana” tabeli IoC, na kartach telemetrii oraz w tabeli alertów.
  */
 function formatUtcTimestamp(isoValue) {
+  // Gdy brak daty (null/undefined/pusty napis), zwracamy estetyczną pauzę.
   if (!isoValue) return "—";
   const parsed = new Date(isoValue);
+  // `Number.isNaN(parsed.getTime())` wykrywa niepoprawną datę (Invalid Date) — zwracamy wtedy surowy tekst.
   if (Number.isNaN(parsed.getTime())) return String(isoValue);
-  // `toISOString()` zawsze zwraca czas w strefie UTC w formacie `YYYY-MM-DDTHH:MM:SS.sssZ`.
+  // `toISOString()` zawsze zwraca czas w strefie UTC w formacie `YYYY-MM-DDTHH:MM:SS.sssZ`:
+  // zamieniamy literę `T` na spację i ucinamy milisekundy (`.slice(0, 19)` bierze pierwsze 19 znaków).
   return parsed.toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
-/** Mapuje status reputacji adresu IP (`TRUSTED` / `BANNED` / `UNKNOWN`) na klasę kolorystyczną z `siem.css`. */
+/** Mapuje status reputacji adresu IP (`TRUSTED` / `BANNED` / `UNKNOWN`) na klasę kolorystyczną odznaki z `siem.css`. */
 function getIocBadgeClass(status) {
+  // `String(status || "").toUpperCase()` uodparnia funkcję na `null`/`undefined` i wielkość liter.
   switch (String(status || "").toUpperCase()) {
     case "TRUSTED":
-      return "badge-trusted";
+      return "badge-trusted";  // Zielona odznaka (biała lista)
     case "BANNED":
-      return "badge-banned";
+      return "badge-banned";   // Czerwona odznaka (zablokowany)
     default:
-      return "badge-unknown";
+      return "badge-unknown";  // Pomarańczowa odznaka (nieznany)
+  }
+}
+
+/** Mapuje status kondycji maszyny z telemetrii (`OK` / `WARNING` / `OFFLINE`) na klasę odznaki z `siem.css`. */
+function getTelemetryBadgeClass(status) {
+  switch (String(status || "").toUpperCase()) {
+    case "OK":
+      return "badge-ok";       // Zielona (wszystkie metryki poniżej progów)
+    case "WARNING":
+      return "badge-warning";  // Pomarańczowa (przekroczono próg CPU/RAM/dysku)
+    case "OFFLINE":
+      return "badge-offline";  // Czerwona (host nieaktywny lub błąd połączenia)
+    default:
+      return "badge-info";
   }
 }
 
@@ -78,36 +100,43 @@ function showBanner(selector, message, type = "info") {
     banner.className = "siem-status-banner hidden";
     return;
   }
+  // Bezpieczny zapis wyłącznie przez `textContent` (nigdy `innerHTML`).
   banner.textContent = message;
   // Warianty klasy `type`: `"info"` | `"success"` (zielona ramka) | `"error"` (czerwona ramka).
   banner.className = `siem-status-banner ${type}`;
 }
 
+/** Skrót do wyświetlania komunikatów operacyjnych nad panelem Monitoring (`#dashboardStatus`). */
 function showDashboardStatus(message, type = "info") {
   showBanner("#dashboardStatus", message, type);
 }
 
+/** Skrót do wyświetlania komunikatów operacyjnych nad panelem Konfiguracja (`#configStatus`). */
 function showConfigStatus(message, type = "info") {
   showBanner("#configStatus", message, type);
 }
 
 /**
  * Otwiera nieblokujące, natywne okno `<dialog id="confirmDeleteDialog">` (zamiast zakazanego `window.confirm`).
- * Zapisuje akcję `onConfirm` w zmiennej `pendingDeleteAction` — zostanie wywołana po kliknięciu `#confirmDeleteYesBtn`.
+ * Wzorzec z opóźnionym callbackiem: funkcję `onConfirm` odkładamy w zmiennej modułu `pendingDeleteAction`,
+ * a nasłuchiwacz przycisku `#confirmDeleteYesBtn` w `initApp()` wykona ją dopiero po kliknięciu „Usuń”.
  */
 function askDeleteConfirmation(descriptionText, onConfirm) {
   const dialog = document.querySelector("#confirmDeleteDialog");
   const textEl = document.querySelector("#confirmDeleteText");
   if (!dialog || !textEl) return;
 
+  // Wpisujemy tekst pytania przez `textContent` (bezpieczne nawet gdy nazwa hosta zawiera znaki `< >`).
   textEl.textContent = descriptionText;
   pendingDeleteAction = onConfirm;
+  // `showModal()` wyświetla `<dialog>` na warstwie top-layer przeglądarki z przyciemnionym tłem.
   dialog.showModal();
 }
 
 /**
  * Przełącza aktywny widok SPA między Panelem monitoringu (`dashboard`) a Konfiguracją (`config`)
  * oraz podświetla właściwą zakładkę klasą `.active`.
+ * Operator `?.` (optional chaining) chroni przed błędem, gdyby któryś element nie istniał w DOM.
  */
 function setActiveView(viewName) {
   const viewDashboard = document.querySelector("#viewDashboard");
@@ -152,14 +181,16 @@ function initThemeToggle() {
 
 /**
  * Wypełnia listę rozwijaną `<select id="filterHost">` nad tabelą alertów aktualnymi maszynami z bazy,
- * zachowując wcześniej wybrany filtr (`previousValue`), jeśli nadal istnieje.
+ * zachowując wcześniej wybrany filtr (`previousValue`), jeśli nadal istnieje na nowej liście.
  */
 function populateHostFilter(hosts) {
   const selectEl = document.querySelector("#filterHost");
   if (!selectEl) return;
 
+  // Zapamiętujemy aktualnie wybrane ID hosta, żeby odświeżenie danych nie resetowało filtra analitykowi.
   const previousValue = selectEl.value;
   clearContainer(selectEl);
+  // Pierwsza opcja o pustym `value=""` oznacza brak filtrowania po maszynie.
   selectEl.appendChild(createEl("option", { text: "Wszystkie maszyny", attrs: { value: "" } }));
 
   for (const host of hosts) {
@@ -170,21 +201,25 @@ function populateHostFilter(hosts) {
       })
     );
   }
+  // Przywracamy wybór użytkownika (jeśli usunięto tego hosta, przeglądarka bezpiecznie nie dopasuje wartości).
   selectEl.value = previousValue;
 }
 
 /**
  * Renderuje karty wszystkich monitorowanych maszyn w `#hostsContainer` oraz aktualizuje kafelek KPI `#kpiHostsCount`.
  * Wzorzec bezpiecznego budowania złożonych komponentów przez `createEl` (zero `innerHTML`).
+ * KPI (Key Performance Indicators) to w dashboardach SOC te trzy duże kafelki liczbowe na samej górze panelu Monitoring.
  */
 function renderHostsCards(hosts) {
   const container = document.querySelector("#hostsContainer");
   const kpiHosts = document.querySelector("#kpiHostsCount");
+  // Aktualizacja pierwszego kafelka KPI („Monitorowane maszyny”).
   if (kpiHosts) {
     kpiHosts.textContent = String(hosts.length);
   }
   if (!container) return;
 
+  // Czyścimy stare karty przed zbudowaniem świeżego widoku (przez `replaceChildren()`).
   clearContainer(container);
 
   if (hosts.length === 0) {
@@ -198,20 +233,25 @@ function renderHostsCards(hosts) {
   }
 
   for (const host of hosts) {
-    // Ramka telemetrii konkretnej maszyny — przekazywana dalej do `handleFetchTelemetry`, żeby ją zaktualizować.
+    // Ramka telemetrii konkretnej maszyny — jeśli wcześniej pobraliśmy już metryki tego hosta,
+    // odtwarzamy je z `telemetryCache`, aby przełączanie zakładek nie zerowało ich do `--%`.
     const telemetryBox = createEl("div", {
       className: "siem-telemetry-box",
       attrs: { id: `telemetry-host-${host.id}` },
-      children: [
-        createEl("span", { text: "CPU: --%" }),
-        createEl("span", { text: "RAM: --%" }),
-        createEl("span", { text: "Dysk: --%" }),
-        createEl("span", { text: "Uptime: --" }),
-        createEl("span", { text: "Status: nieodczytany" }),
-      ],
     });
+    if (telemetryCache.has(host.id)) {
+      renderTelemetryBox(telemetryBox, telemetryCache.get(host.id));
+    } else {
+      // Domyślny stan karty przed pierwszym kliknięciem „Odśwież metryki”.
+      telemetryBox.appendChild(createEl("span", { text: "CPU: --%" }));
+      telemetryBox.appendChild(createEl("span", { text: "RAM: --%" }));
+      telemetryBox.appendChild(createEl("span", { text: "Dysk: --%" }));
+      telemetryBox.appendChild(createEl("span", { text: "Uptime: --" }));
+      telemetryBox.appendChild(createEl("span", { text: "Status: nieodczytany" }));
+    }
 
-    // Przycisk odczytu telemetrii na żywo (`GET /api/hosts/{id}/telemetry`).
+    // Przycisk odczytu telemetrii na żywo (`GET /api/hosts/{id}/telemetry`) — domknięcie (closure)
+    // przekazuje konkretny obiekt `host` oraz powiązaną z tą kartą ramkę `telemetryBox`.
     const btnTelemetry = createEl("button", {
       className: "siem-btn",
       text: "Odśwież metryki",
@@ -227,7 +267,8 @@ function renderHostsCards(hosts) {
     });
     btnLogs.addEventListener("click", () => handleCollectLogs(host));
 
-    // Złożenie całej karty `<article>` z nagłówkiem, odznaką aktywności, ramką telemetrii i przyciskami.
+    // Złożenie całej karty `<article>`: nagłówek (nazwa + metadane + flaga ACTIVE/INACTIVE z bazy),
+    // ramka telemetrii oraz pasek dwóch przycisków operacyjnych.
     const card = createEl("article", {
       className: ["siem-card", "siem-host-card"],
       children: [
@@ -243,6 +284,7 @@ function renderHostsCards(hosts) {
                 }),
               ],
             }),
+            // Odznaka konfiguracji (`host.is_active`) — mówi, czy host jest włączony do monitorowania w bazie.
             createEl("span", {
               className: ["siem-badge", host.is_active ? "badge-ok" : "badge-warning"],
               text: host.is_active ? "ACTIVE" : "INACTIVE",
@@ -261,7 +303,10 @@ function renderHostsCards(hosts) {
   }
 }
 
-/** Wypełnia pola formularza w `<dialog id="hostEditDialog">` bieżącymi danymi wybranej maszyny i otwiera modal. */
+/**
+ * Wypełnia pola formularza w `<dialog id="hostEditDialog">` bieżącymi danymi wybranej maszyny i otwiera modal.
+ * Ukryte pole `#editHostId` przechowuje ID edytowanego rekordu potrzebne później w `PUT /api/hosts/{id}`.
+ */
 function openHostEditModal(host) {
   const dialog = document.querySelector("#hostEditDialog");
   if (!dialog) return;
@@ -271,8 +316,10 @@ function openHostEditModal(host) {
   document.querySelector("#editHostIp").value = host.ip_address;
   document.querySelector("#editHostOsType").value = host.os_type;
   document.querySelector("#editHostConnMode").value = host.connection_mode;
+  // Dla `null` podstawiamy pusty napis `""`, aby w polu tekstowym nie wyświetliło się dosłowne `"null"`.
   document.querySelector("#editHostSshUser").value = host.ssh_user || "";
   document.querySelector("#editHostSshPort").value = String(host.ssh_port);
+  // Checkbox używa właściwości `.checked` (wartość logiczna true/false), a nie `.value`.
   document.querySelector("#editHostActive").checked = Boolean(host.is_active);
 
   dialog.showModal();
@@ -280,7 +327,7 @@ function openHostEditModal(host) {
 
 /**
  * Renderuje tabelę administracyjną maszyn w zakładce Konfiguracja (`#hostsListAdmin`)
- * z przyciskami "Edytuj" (otwiera `<dialog>`) i "Usuń" (otwiera potwierdzenie `<dialog>`).
+ * z przyciskami „Edytuj” (otwiera `<dialog id="hostEditDialog">`) i „Usuń” (otwiera `<dialog id="confirmDeleteDialog">`).
  */
 function renderHostsAdminTable(hosts) {
   const tbody = document.querySelector("#hostsListAdmin");
@@ -289,6 +336,7 @@ function renderHostsAdminTable(hosts) {
   clearContainer(tbody);
 
   if (hosts.length === 0) {
+    // Pusty stan tabeli — jedna komórka rozciągnięta przez `colspan="6"` na wszystkie 6 kolumn.
     tbody.appendChild(
       createEl("tr", {
         children: [
@@ -304,6 +352,7 @@ function renderHostsAdminTable(hosts) {
   }
 
   for (const host of hosts) {
+    // Przycisk „Edytuj” otwiera modal z bieżącymi wartościami tego konkretnego hosta.
     const editBtn = createEl("button", {
       className: "siem-btn",
       text: "Edytuj",
@@ -311,6 +360,8 @@ function renderHostsAdminTable(hosts) {
     });
     editBtn.addEventListener("click", () => openHostEditModal(host));
 
+    // Przycisk „Usuń” nie kasuje od razu — najpierw prosi o potwierdzenie w `<dialog>`,
+    // przekazując funkcję zwrotną (`async () => ...`), która wykona się po kliknięciu „Usuń” w modalu.
     const deleteBtn = createEl("button", {
       className: ["siem-btn", "siem-btn-danger"],
       text: "Usuń",
@@ -327,6 +378,7 @@ function renderHostsAdminTable(hosts) {
       );
     });
 
+    // Złożenie wiersza `<tr>` z 6 komórkami `<td>` (ID, Nazwa, Adres IP, System, Tryb, Akcje).
     const row = createEl("tr", {
       children: [
         createEl("td", { className: "siem-mono", text: host.id }),
@@ -461,15 +513,116 @@ async function loadIocsAdmin() {
 // TODO (Etap 2 i Etap 5): Telemetria, potok logów, tabela alertów i modal raw_log
 // =====================================================================
 
-/** Wywoływane po kliknięciu "Odśwież metryki" na karcie konkretnej maszyny. */
+/**
+ * Wypełnia ramkę `telemetryBox` odczytanymi metrykami lub stanem błędu `OFFLINE`
+ * WYŁĄCZNIE przez `createEl` (`textContent`). Używane zarówno po kliknięciu „Odśwież metryki”,
+ * jak i przy odtwarzaniu kart z `telemetryCache` po przełączeniu zakładki.
+ */
+function renderTelemetryBox(telemetryBox, data) {
+  // Czyścimy poprzednią zawartość ramki (np. napis „Odczytywanie metryk...” albo stare dane).
+  clearContainer(telemetryBox);
+  // Ścieżka awaryjna: gdy serwer nie odpowiedział (np. 503 dla wyłączonej VM), wyświetlamy placeholdery + odznakę OFFLINE.
+  if (!data || data.offline) {
+    telemetryBox.appendChild(createEl("span", { text: "CPU: --%" }));
+    telemetryBox.appendChild(createEl("span", { text: "RAM: --%" }));
+    telemetryBox.appendChild(createEl("span", { text: "Dysk: --%" }));
+    telemetryBox.appendChild(createEl("span", { text: "Uptime: --" }));
+    telemetryBox.appendChild(
+      createEl("span", {
+        children: [
+          // `document.createTextNode` tworzy czysty węzeł tekstowy obok kolorowego `<span>` odznaki.
+          document.createTextNode("Status: "),
+          createEl("span", { className: ["siem-badge", "badge-offline"], text: "OFFLINE" }),
+        ],
+      })
+    );
+    return;
+  }
+
+  // Ścieżka sukcesu: formatujemy wartości procentowe do 1 miejsca po przecinku (`toFixed(1)`) i kolorujemy status.
+  // Metryki zgłoszone w `exceeded_metrics` (np. `["ram"]`) wyróżniamy klasą `.siem-text-critical` na czerwono,
+  // bez ujawniania dokładnych wartości progów z pliku `.env`.
+  const statusLabel = String(data.status || "OK").toUpperCase();
+  const exceeded = new Set(Array.isArray(data.exceeded_metrics) ? data.exceeded_metrics : []);
+  telemetryBox.appendChild(
+    createEl("span", {
+      className: exceeded.has("cpu") ? "siem-text-critical" : "",
+      text: `CPU: ${Number(data.cpu_percent).toFixed(1)}%`,
+    })
+  );
+  telemetryBox.appendChild(
+    createEl("span", {
+      className: exceeded.has("ram") ? "siem-text-critical" : "",
+      text: `RAM: ${Number(data.ram_percent).toFixed(1)}%`,
+    })
+  );
+  telemetryBox.appendChild(
+    createEl("span", {
+      className: exceeded.has("disk") ? "siem-text-critical" : "",
+      text: `Dysk: ${Number(data.disk_percent).toFixed(1)}%`,
+    })
+  );
+  telemetryBox.appendChild(createEl("span", { text: `Uptime: ${data.uptime}` }));
+  telemetryBox.appendChild(
+    createEl("span", {
+      children: [
+        document.createTextNode("Status: "),
+        createEl("span", {
+          className: ["siem-badge", getTelemetryBadgeClass(statusLabel)],
+          text: statusLabel,
+        }),
+      ],
+    })
+  );
+  // Czas ostatniego pomiaru z backendu (`checked_at`) sformatowany w UTC.
+  telemetryBox.appendChild(
+    createEl("span", {
+      className: "siem-muted",
+      text: `Pomiar: ${formatUtcTimestamp(data.checked_at)}`,
+    })
+  );
+}
+
+/**
+ * Wywoływane po kliknięciu „Odśwież metryki” na karcie konkretnej maszyny (Etap 2).
+ * Pobiera `TelemetryResponse` z `/api/hosts/{id}/telemetry`, zapisuje wynik w `telemetryCache`
+ * i aktualizuje ramkę `telemetryBox`. Przy błędzie połączenia (np. wyłączona VM -> HTTP 503)
+ * oznacza kartę jako `OFFLINE` i pokazuje czytelny komunikat w banerze `#dashboardStatus`.
+ */
 async function handleFetchTelemetry(host, telemetryBox) {
-  showDashboardStatus("");
+  // Natychmiastowy stan ładowania w banerze i na karcie (odczyt CPU/SSH trwa ok. 0.5–1s).
+  showDashboardStatus(`Odczytywanie telemetrii maszyny ${host.hostname}...`, "info");
+  clearContainer(telemetryBox);
+  telemetryBox.appendChild(createEl("span", { className: "siem-muted", text: "Odczytywanie metryk..." }));
+
   try {
+    // Wywołanie `GET /api/hosts/{id}/telemetry` przez klienta `logsApi`.
     const data = await logsApi.getTelemetry(host.id);
-    // TODO (Etap 2): Wyczyść `telemetryBox` (`clearContainer`) i wstaw przez `createEl`
-    // odczytane wartości `cpu_percent`, `ram_percent`, `disk_percent`, `uptime` oraz odznakę `status` (`OK` / `WARNING`).
+    const statusLabel = String(data.status || "OK").toUpperCase();
+    // Zapis w pamięci podręcznej `Map`, żeby przełączanie zakładek nie kasowało tych metryk.
+    telemetryCache.set(host.id, data);
+    renderTelemetryBox(telemetryBox, data);
+
+    // Informacja zwrotna w górnym banerze (wyróżniamy przekroczenie progów ostrzegawczych lub tryb OFFLINE).
+    if (statusLabel === "WARNING") {
+      const labels = { cpu: "CPU", ram: "RAM", disk: "Dysk" };
+      const exceededNames = Array.isArray(data.exceeded_metrics)
+        ? data.exceeded_metrics.map((m) => labels[m] || m.toUpperCase()).join(", ")
+        : "";
+      const detail = exceededNames ? ` (${exceededNames})` : "";
+      showDashboardStatus(
+        `Telemetria [${host.hostname}]: przekroczono próg ostrzegawczy${detail} (status WARNING).`,
+        "error"
+      );
+    } else if (statusLabel === "OFFLINE") {
+      showDashboardStatus(`Telemetria [${host.hostname}]: maszyna jest oznaczona jako nieaktywna (OFFLINE).`, "info");
+    } else {
+      showDashboardStatus(`Zaktualizowano metryki maszyny ${host.hostname} (status OK).`, "success");
+    }
   } catch (err) {
-    // Opcjonalnie możesz tu oznaczyć w `telemetryBox` status `OFFLINE` (`badge-offline`).
+    // Gdy zdalna maszyna nie odpowiada (np. wyłączony Vagrant -> 503), zapisujemy stan OFFLINE na karcie.
+    telemetryCache.set(host.id, { offline: true });
+    renderTelemetryBox(telemetryBox, { offline: true });
     showDashboardStatus(`Telemetria [${host.hostname}]: ${err.message}`, "error");
   }
 }
@@ -561,6 +714,7 @@ async function refreshAllData() {
  */
 function clearSensitiveDOM() {
   cachedHosts = [];
+  telemetryCache.clear();
   // TODO (Etap 5 — Higiena sesji po wylogowaniu):
   // Wyczyść zawartość kontenerów `#hostsContainer`, `#alertsBody`, `#hostsListAdmin`, `#iocListAdmin`
   // za pomocą `clearContainer(...)` oraz wyzeruj liczniki `#kpiHostsCount`, `#kpiAlertsTotal`, `#kpiCriticalCount`.
@@ -591,9 +745,17 @@ export function initApp() {
     document.querySelector("#loginBtn")?.click();
   });
 
-  // Przełączanie zakładek Monitoring / Konfiguracja.
-  document.querySelector("#navDashboard")?.addEventListener("click", () => setActiveView("dashboard"));
-  document.querySelector("#navConfig")?.addEventListener("click", () => setActiveView("config"));
+  // Przełączanie zakładek Monitoring <-> Konfiguracja:
+  // W obie strony dociągamy świeże dane z API (`refreshAllData()`), dzięki czemu zmiany zrobione
+  // w Swaggerze lub drugiej zakładce są widoczne od razu, a `telemetryCache` zachowuje już odczytane metryki.
+  document.querySelector("#navDashboard")?.addEventListener("click", async () => {
+    setActiveView("dashboard");
+    await refreshAllData();
+  });
+  document.querySelector("#navConfig")?.addEventListener("click", async () => {
+    setActiveView("config");
+    await refreshAllData();
+  });
 
   // Odświeżanie danych oraz natychmiastowa reakcja na zmianę filtrów alertów.
   document.querySelector("#refreshHostsBtn")?.addEventListener("click", refreshAllData);
@@ -608,26 +770,30 @@ export function initApp() {
 
   // WZORZEC GOTOWY: Obsługa formularza dodawania nowej maszyny (`POST /api/hosts`).
   hostForm?.addEventListener("submit", async (e) => {
-    e.preventDefault();
+    e.preventDefault();  // Zatrzymuje domyślne przeładowanie strony przez przeglądarkę
     showConfigStatus("");
 
+    // Zbieramy wartości pól formularza do obiektu zgodnego ze schematem `HostCreate` po stronie FastAPI.
     const payload = {
       hostname: document.querySelector("#hostHostname")?.value.trim() || "",
       ip_address: document.querySelector("#hostIp")?.value.trim() || "",
       os_type: document.querySelector("#hostOsType")?.value || "WINDOWS",
       connection_mode: document.querySelector("#hostConnMode")?.value || "LOCAL",
+      // Puste pole użytkownika SSH wysyłamy jako `null`, aby backend użył domyślnego `SSH_DEFAULT_USER` z `.env`.
       ssh_user: document.querySelector("#hostSshUser")?.value.trim() || null,
+      // `Number(...)` zamienia wartość tekstową z `<input type="number">` na liczbę całkowitą.
       ssh_port: Number(document.querySelector("#hostSshPort")?.value || 22),
       is_active: true,
     };
 
     try {
       await hostsApi.create(payload);
-      hostForm.reset();
-      document.querySelector("#hostSshPort").value = "22";
+      hostForm.reset();  // Czyści wszystkie pola formularza po udanym zapisie
+      document.querySelector("#hostSshPort").value = "22";  // Przywraca domyślny port SSH 22
       showConfigStatus(`Dodano maszynę ${payload.hostname}.`, "success");
-      await refreshAllData();
+      await refreshAllData();  // Odświeża karty maszyn, tabelę admina i filtr alertów
     } catch (err) {
+      // Wyświetla czytelny komunikat błędu z backendu (np. 400 duplikat, 403 brak uprawnień, 422 błędne IP).
       showConfigStatus(err.message, "error");
     }
   });
@@ -637,6 +803,7 @@ export function initApp() {
     e.preventDefault();
     showConfigStatus("");
 
+    // Odczytujemy ID maszyny z ukrytego pola `<input id="editHostId" type="hidden">`.
     const hostId = Number(document.querySelector("#editHostId")?.value);
     const payload = {
       hostname: document.querySelector("#editHostHostname")?.value.trim() || "",
@@ -645,6 +812,7 @@ export function initApp() {
       connection_mode: document.querySelector("#editHostConnMode")?.value || "LOCAL",
       ssh_user: document.querySelector("#editHostSshUser")?.value.trim() || null,
       ssh_port: Number(document.querySelector("#editHostSshPort")?.value || 22),
+      // `Boolean(...?.checked)` odczytuje stan checkboxa „Maszyna aktywna”.
       is_active: Boolean(document.querySelector("#editHostActive")?.checked),
     };
 
@@ -658,11 +826,14 @@ export function initApp() {
     }
   });
 
+  // Przycisk „Anuluj” w modalu edycji hosta zamyka okno bez zapisywania zmian.
   document.querySelector("#cancelHostEditBtn")?.addEventListener("click", () => {
     hostEditDialog?.close();
   });
 
-  // Obsługa przycisków "Usuń" / "Anuluj" w wspólnym modalu potwierdzenia `<dialog id="confirmDeleteDialog">`.
+  // Obsługa przycisków „Usuń” / „Anuluj” w wspólnym modalu potwierdzenia `<dialog id="confirmDeleteDialog">`.
+  // Najpierw zamykamy okno i pobieramy odłożoną funkcję `pendingDeleteAction`, a zaraz potem zerujemy zmienną,
+  // żeby zapobiec podwójnemu wykonaniu usunięcia.
   document.querySelector("#confirmDeleteYesBtn")?.addEventListener("click", async () => {
     confirmDialog?.close();
     if (typeof pendingDeleteAction === "function") {
@@ -681,7 +852,7 @@ export function initApp() {
     confirmDialog?.close();
   });
 
-  // GOTOWE: Obsługa formularza dodawania adresu IP do rejestru (`#iocForm` -> wymaga implementacji `iocsApi.create` w Etapie 1).
+  // Obsługa formularza dodawania adresu IP do rejestru (`#iocForm` -> `POST /api/iocs`).
   iocForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     showConfigStatus("");
@@ -700,14 +871,15 @@ export function initApp() {
   });
 
   // Subskrypcje sesji (muszą być zarejestrowane przed wywołaniem `initAuth()` w `main.js`!):
-  // Po zalogowaniu ukrywamy ekran gościa, odkrywamy nawigację, egzekwujemy RBAC na `#navConfig`
-  // i pobieramy świeże dane z API.
+  // Po zalogowaniu (lub odtworzeniu sesji z ciasteczka po F5) ukrywamy ekran gościa,
+  // odkrywamy nawigację, egzekwujemy RBAC na `#navConfig` i pobieramy świeże dane z API.
   onLoginSuccess((user) => {
     currentUserRole = user?.role || null;
     guestNotice?.classList.add("hidden");
     navTabs?.classList.remove("hidden");
 
     // Kontrola widoczności RBAC w UI (Etap 1): zakładka Konfiguracja jest widoczna wyłącznie dla roli `ADMIN`.
+    // `classList.toggle("hidden", warunek)` dodaje klasę gdy warunek=true (dla ANALYST) i usuwa gdy false (dla ADMIN).
     // Uwaga: to udogodnienie UX — właściwą kontrolę dostępu egzekwuje backend kodami `403 Forbidden`.
     const navConfigBtn = document.querySelector("#navConfig");
     if (navConfigBtn) {
@@ -718,7 +890,7 @@ export function initApp() {
     refreshAllData();
   });
 
-  // Po wylogowaniu lub wygaśnięciu sesji zerujemy rolę, chowamy widoki robocze i fizycznie czyścimy DOM.
+  // Po wylogowaniu lub wygaśnięciu sesji (HTTP 401) zerujemy rolę, chowamy widoki robocze i fizycznie czyścimy DOM.
   onLogoutSuccess(() => {
     currentUserRole = null;
     navTabs?.classList.add("hidden");

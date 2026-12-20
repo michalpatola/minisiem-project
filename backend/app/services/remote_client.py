@@ -45,6 +45,8 @@ class RemoteClient:
         # Czytelny komunikat ostatniego błędu połączenia (używany w routerze do zwrócenia HTTP 502/503).
         self.last_error: str | None = None
 
+    # Wrapper property zamienia metodę klasy w dynamiczny atrybut tylko do odczytu.
+    # Czemu nie zwykły atrybut? M.in. zawsze wylicza się na żywo przy każdym odczycie.
     @property
     def is_connected(self) -> bool:
         """Zwraca True, gdy sesja SSH została pomyślnie nawiązana w `__enter__`."""

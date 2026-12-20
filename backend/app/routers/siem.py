@@ -11,6 +11,7 @@ Główny router domenowy systemu miniSIEM (`app/routers/siem.py`).
 Kontrakty tras, schematów wejścia/wyjścia, kodów HTTP oraz autoryzacji znajdują się
 w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.4 oraz Etapy 1–4).
 """
+import paramiko
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -25,7 +26,9 @@ from app.schemas.siem import (
     IOCCreate,
     IOCResponse,
     IOCUpdate,
+    TelemetryResponse,
 )
+from app.services.log_collector import LogCollector
 
 # Prefiks `/api` jest automatycznie doklejany przed każdą trasą w tym pliku (np. `/hosts` -> `/api/hosts`).
 router = APIRouter(prefix="/api")
@@ -346,6 +349,7 @@ def delete_ioc(
 
 @router.get(
     "/hosts/{host_id}/telemetry",
+    response_model=TelemetryResponse,
     status_code=status.HTTP_200_OK,
     tags=["Telemetry, Logs & Alerts"],
     summary="Pobranie bieżących metryk zasobów maszyny (CPU, RAM, Dysk, Uptime)",
@@ -353,19 +357,47 @@ def delete_ioc(
 def get_host_telemetry(
     host_id: int,
     db: Session = Depends(get_db),
-    # Wymuszenie aktywnej sesji (ADMIN lub ANALYST) — brak sesji zwraca 401 Unauthorized.
+    # Odczyt telemetrii dozwolony dla obu zalogowanych ról (ADMIN i ANALYST); brak sesji -> 401.
     current_user: User = Depends(get_current_user),
-):
+) -> dict:
     """
-    TODO (Etap 2):
-    Pobierz bieżącą telemetrię wskazanej maszyny i zwróć `TelemetryResponse`
-    zgodnie z kontraktem w `miniSIEM_specyfikacja.md` (Sekcja 3.4 i Etap 2).
+    Pobiera na żądanie bieżącą telemetrię maszyny (`LOCAL` przez `psutil` albo `SSH` przez `RemoteClient`).
+    Błędy połączenia sieciowego/SSH zwracane są kontrolowanie jako `503 Service Unavailable`,
+    a błędy odczytu/parsowania po stronie zdalnego hosta jako `502 Bad Gateway` (bez awarii serwera).
     """
-    _ = (host_id, db, current_user)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Endpoint telemetrii oczekuje na implementację w Etapie 2 (routers/siem.py).",
-    )
+    _ = current_user
+
+    # 1. Odszukanie maszyny po ID (404 Not Found, jeśli nie istnieje).
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nie znaleziono maszyny o ID={host_id}.",
+        )
+
+    # 2. Delegacja odczytu do serwisu `LogCollector` z przechwyceniem błędów komunikacji zdalnej.
+    #    Uwaga (`from exc`): jawne wiązanie łańcucha wyjątków spełnia dobrą praktykę Pythona i regułę Ruff B904.
+    try:
+        return LogCollector.collect_host_telemetry(host)
+    except (ConnectionError, TimeoutError, paramiko.SSHException) as exc:
+        # HTTP 503 Service Unavailable — nie udało się nawiązać połączenia z maszyną docelową:
+        #   * VM jest wyłączona (np. `vagrant halt`), ma złe IP lub zamknięty port SSH (ConnectionRefused / timeout),
+        #   * odrzucone uwierzytelnienie SSH (zły login, zły klucz `SSH_KEY_FILE` lub złe hasło w `.env`),
+        #   * błąd protokołu SSH lub zerwanie sesji w trakcie komunikacji (`paramiko.SSHException`).
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Maszyna '{host.hostname}' ({host.ip_address}) jest niedostępna: {exc}",
+        ) from exc  # rzucenie HTTPException jest bezpośrednim skutkiem rzucenia jednego z trzech uprzednio wymienionych wyjątków
+    except RuntimeError as exc:
+        # HTTP 502 Bad Gateway — sesja SSH się udała, ale zdalny host zwrócił błędną / niekompletną odpowiedź:
+        #   * puste wyjście komendy (np. błąd wykonania po stronie zdalnego systemu lub brak narzędzia),
+        #   * źle ustawiony `os_type` (np. Linux oznaczony jako `WINDOWS` -> polecenie zwraca błąd zamiast metryk),
+        #   * brak wymaganych pól (`CPU`, `RAM`, `DISK`, `UPTIME`), wartości nieliczbowe lub uszkodzony JSON,
+        #   * nieobsługiwany tryb `connection_mode` spoza `LOCAL` / `SSH`.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Błąd odczytu telemetrii z maszyny '{host.hostname}': {exc}",
+        ) from exc
 
 
 @router.post(
