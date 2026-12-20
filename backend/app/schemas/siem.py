@@ -164,6 +164,8 @@ class TelemetryResponse(BaseModel):
     # Ocena kondycji względem progów `TELEMETRY_WARN_*` z `config.py` (lub `OFFLINE` dla nieaktywnej maszyny).
     status: Literal["OK", "WARNING", "OFFLINE"]
     checked_at: datetime
+    # Lista nazw zasobów, które przekroczyły próg ostrzegawczy (np. `["ram"]`), bez ujawniania samych wartości progów z `.env`.
+    exceeded_metrics: list[Literal["cpu", "ram", "disk"]] = Field(default_factory=list)
 
 
 class LogFetchResponse(BaseModel):

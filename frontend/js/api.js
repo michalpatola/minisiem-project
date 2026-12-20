@@ -285,12 +285,20 @@ export const iocsApi = {
 };
 
 /**
- * TODO (Etapy 2–5): Klient telemetrii, potoku ETL logów oraz odczytu alertów.
+ * Klient telemetrii (Etap 2), potoku ETL logów oraz odczytu alertów (Etap 5).
+ * ETL:
+ *  Extract - pobieranie surowych danych,
+ *  Transform - normalizacja do wspólnego schematu,
+ *  Load - zapis docelowy i archiwizacja.
  */
 export const logsApi = {
+  /** Pobiera bieżące metryki zasobów (CPU, RAM, dysk, uptime, status) dla wskazanej maszyny. */
   async getTelemetry(hostId) {
-    // TODO (Etap 2): Wyślij GET /hosts/{hostId}/telemetry i zwróć obiekt JSON metryk.
-    throw new Error("TODO (Etap 2): Uzupełnij metodę logsApi.getTelemetry() w pliku js/api.js.");
+    const res = await request("/hosts/" + encodeURIComponent(hostId) + "/telemetry");
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się pobrać telemetrii maszyny."));
+    }
+    return await res.json();
   },
 
   async fetchHostLogs(hostId) {
