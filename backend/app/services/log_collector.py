@@ -15,6 +15,7 @@ import base64  # Kodowanie UTF-16LE Base64 dla `powershell -EncodedCommand` (eli
 import json  # Parsowanie wyjścia JSON z PowerShella (telemetria zdalnego Windows i Windows 4625) oraz `journalctl`
 import os  # Wyznaczenie dysku systemowego na Windows (`SystemDrive`, domyślnie C:\)
 import re  # Wyrażenia regularne do wyodrębniania użytkownika i IP z komunikatów `sshd` / `sudo`
+import shlex  # Bezpieczne łączenie listy argumentów w komendę powłoki dla zdalnych wywołań SSH (chroni spacje w datach)
 import subprocess  # Bezpieczne uruchamianie poleceń lokalnych z `shell=False` i `timeout=...`
 from datetime import datetime, timezone
 
@@ -40,10 +41,42 @@ class LogCollector:
     Wszystkie metody są statyczne (`@staticmethod`), bo serwis nie przechowuje żadnego stanu między wywołaniami.
     """
 
-    # TODO (Etap 3): Zdefiniuj skompilowane wyrażenia regularne dla komunikatów SSH oraz sudo
-    # zgodnie z wymaganiami w `miniSIEM_specyfikacja.md` (Sekcja 3.3 i Etap 3).
-    # Słownik mapuje kod zdarzenia ("FAILED_LOGIN", "INVALID_USER", "SUDO_USAGE") -> obiekt `re.Pattern`.
-    LINUX_PATTERNS: dict[str, re.Pattern[str]] = {}
+    # Skompilowane wyrażenia regularne (Etap 3) dla komunikatów OpenSSH (`sshd`) oraz `sudo`.
+    # Kolejność kluczy ma znaczenie: najpierw dopasowujemy `FAILED_LOGIN` (które zawiera opcjonalne
+    # `invalid user`), a dopiero potem `INVALID_USER` (z wielkiej litery `Invalid user`), dzięki czemu
+    # linia `Failed password for invalid user ...` nigdy nie zostanie błędnie sklasyfikowana jako `INVALID_USER`.
+    # Użycie `\S+` dla `(?P<user>...)` celowo akceptuje nietypowe znaki w nazwie konta - w tym testowy
+    # payload XSS `<img_src=x_onerror=alert(1)>` wysyłany przez `tools/trigger_ssh_events.py --test-html-login`.
+    #
+    # Bardziej zaawansowane elementy składni regex:
+    # \s - Dowolny biały znak.
+    # \S - Dowolny znak niebędący spacją.
+    # *? - leniwy kwantyfikator * - dopasuj jak najmniej znaków, żeby zatrzymać się przy pierwszym napotkanym następnym elemencie
+    # (zamiast zachłannie do końca linii).
+    # (?P<nazwa>...) - Nazwana grupa przechwytująca.
+    # (?:...) - Grupa nieprzechwytująca.
+    # \b - Granica słowa.
+    LINUX_PATTERNS: dict[str, re.Pattern[str]] = {
+        # Odrzucenie hasła podczas logowania SSH (zarówno dla istniejących kont, np. `root`,
+        # jak i nieistniejących, np. `Failed password for invalid user <user> from <ip> port ...`).
+        "FAILED_LOGIN": re.compile(
+            r"Failed password for (?:invalid user )?(?P<user>\S+) from (?P<ip>\S+)"
+        ),
+        # Próba logowania SSH na nieistniejące konto (`Invalid user <user> from <ip> port ...`).
+        # Wymóg `from (?P<ip>\S+)` odfiltrowuje pomocnicze wpisy bez IP (np. `input_userauth_request`).
+        "INVALID_USER": re.compile(
+            r"\bInvalid user (?P<user>\S+) from (?P<ip>\S+)"
+        ),
+        # Wywołanie lub odrzucenie autoryzacji polecenia `sudo`:
+        # 1) standardowy wiersz `sudo`: ` vagrant : TTY=pts/0 ; ... ; COMMAND=/usr/bin/id` lub błąd hasła/sudoers
+        # ALBO (|)
+        # 2) wiersz PAM: `pam_unix(sudo:auth): authentication failure; ... user=vagrant`.
+        # Wpisy czysto sesyjne (`session opened` / `session closed`) nie pasują i są pomijane.
+        "SUDO_USAGE": re.compile(
+            r"(?:^\s*(?P<user>\S+)\s*:\s*(?P<details>.*(?:COMMAND=|incorrect password|NOT in sudoers).*)"
+            r"|pam_unix\(sudo:auth\):\s*(?P<pam_err>authentication failure.*?\buser=(?P<pam_user>\S+).*))"
+        ),
+    }
 
     # =========================================================================
     # ETAP 2: BEZPIECZNE URUCHAMIANIE PROCESÓW LOKALNYCH I TELEMETRIA (LOCAL/SSH)
@@ -147,16 +180,6 @@ class LogCollector:
         return exceeded
 
     @staticmethod
-    def _evaluate_telemetry_status(cpu_percent: float, ram_percent: float, disk_percent: float) -> str:
-        """
-        Ocenia stan kondycji maszyny względem progów ostrzegawczych `TELEMETRY_WARN_*` z `.env`.
-        Przekroczenie (lub osiągnięcie) któregokolwiek progu podnosi status z `"OK"` na `"WARNING"`.
-        """
-        if LogCollector._find_exceeded_metrics(cpu_percent, ram_percent, disk_percent):
-            return "WARNING"
-        return "OK"
-
-    @staticmethod
     def _collect_local_metrics() -> tuple[float, float, float, str]:
         """Odczytuje bieżące metryki maszyny lokalnej za pomocą wieloplatformowej biblioteki `psutil`."""
         # `interval=0.5` wykonuje krótki, półsekundowy pomiar różnicowy CPU (zamiast zwracać 0.0 przy pierwszym wywołaniu).
@@ -233,6 +256,7 @@ class LogCollector:
                     # 3) RAM (%): (całkowita - wolna) / całkowita * 100, zaokrąglone do 1 miejsca po przecinku.
                     "$ram = [math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100, 1); "
                     # 4) Dysk C: pobranie rozmiaru całkowitego (`Size`) i wolnego miejsca (`FreeSpace`) partycji C:.
+                    # Cudzysłowy można w Pythonie wyescapować backslashem \
                     "$d = Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\"; "
                     # 5) Dysk (%): (rozmiar - wolne) / rozmiar * 100, zaokrąglone do 1 miejsca po przecinku.
                     "$disk = [math]::Round((($d.Size - $d.FreeSpace) / $d.Size) * 100, 1); "
@@ -377,41 +401,219 @@ class LogCollector:
         }
 
     # =========================================================================
+    # ETAP 3: FUNKCJE POMOCNICZE NORMALIZACJI CZASU I ADRESÓW IP
+    # =========================================================================
+
+    @staticmethod
+    def _ensure_utc(dt: datetime) -> datetime:
+        """
+        Gwarantuje, że obiekt `datetime` jest świadomy strefy czasowej (timezone-aware) w UTC.
+        Dlaczego to ważne? SQLite nie zapisuje strefy czasowej natywnie, więc `LogSource.last_fetch`
+        odczytane z bazy może być „naiwne” (`tzinfo is None`), co przy porównaniu z czasem UTC
+        z dzienników systemowych rzuciłoby `TypeError`.
+        """
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @staticmethod
+    def _parse_timestamp(value: object) -> datetime:
+        """
+        Parsuje różne formaty znaczników czasu spotykane w dziennikach OS do obiektu `datetime` (UTC):
+        - obiekt `datetime`,
+        - mikrosekundy od epoki UNIX jako `int` lub cyfry `str` (pole `__REALTIME_TIMESTAMP` z `journalctl -o json`),
+        - format PowerShell `/Date(1703361234567)/` (milisekundy od epoki UNIX),
+        - ISO-8601 z sufiksem `Z` lub przesunięciem strefowym (w tym 7 cyfr ułamkowych z .NET `.ToString('o')`).
+        """
+        if isinstance(value, datetime):
+            return LogCollector._ensure_utc(value)
+
+        if isinstance(value, (int, float)):
+            # Wartości > 10^14 to mikrosekundy (`journalctl`), > 10^11 to milisekundy, mniejsze to sekundy.
+            numeric = float(value)
+            if numeric > 1e14:
+                numeric /= 1_000_000.0
+            elif numeric > 1e11:
+                numeric /= 1_000.0
+            return datetime.fromtimestamp(numeric, tz=timezone.utc)
+
+        text = str(value or "").strip()
+        if not text:
+            return datetime.now(timezone.utc)
+
+        # Czyste cyfry (np. `"1703361234567890"` z `__REALTIME_TIMESTAMP` w `journalctl -o json`).
+        if text.isdigit():
+            return LogCollector._parse_timestamp(int(text)) # taka trochę rekurencja
+
+        # Klasyczny format PowerShell 5.1 dla obiektów DateTime w JSON: `/Date(1703361234567)/`.
+        # (...) - Nienazwana grupa przechwytująca (odwoływanie po indeksach, a nie nazwie).
+        # ms_match.group(1) to będzie dopasowanie dla (-?\d+).
+        # (?:[+-]\d{4})? - ewentualna grupa nieprzechwytująca dla przesunięcia strefy czasowej.
+        ms_match = re.match(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$", text)
+        if ms_match:
+            return datetime.fromtimestamp(int(ms_match.group(1)) / 1000.0, tz=timezone.utc)
+
+        # Format ISO-8601 (np. `2026-12-23T20:15:30.1234567Z`):
+        # zamieniamy końcowe `Z` na `+00:00` i przycinamy ułamek sekundy do maks. 6 cyfr (zgodność z Python 3.10+).
+        iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        # Jeśli znajdzie po kropce więcej niż 6 cyfr, to zamienia je na kropkę i sześć pierwszych cyfr.
+        iso_text = re.sub(r"(\.\d{6})\d+", r"\1", iso_text)
+        try:
+            return LogCollector._ensure_utc(datetime.fromisoformat(iso_text))
+        except ValueError:
+            return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _normalize_source_ip(raw_ip: str | None) -> str:
+        """
+        Normalizuje adres źródłowy odczytany z logu OS:
+        - puste wartości i myślnik `"-"` (charakterystyczny dla lokalnych zdarzeń Windows 4625)
+          zamienia na `"LOCAL_CONSOLE"`,
+        - zdejmuje ewentualny prefiks IPv4-mapped IPv6 (`::ffff:192.168.56.1` -> `192.168.56.1`),
+          dzięki czemu ten sam adres źródłowy z Windows i Linuksa ma identyczną postać pod korelację
+          międzyhostową (`CROSS_HOST_ATTACK`).
+        """
+        cleaned = (raw_ip or "").strip()
+        if not cleaned or cleaned == "-":
+            return "LOCAL_CONSOLE"
+        if cleaned.lower().startswith("::ffff:"):
+            return cleaned[7:]
+        return cleaned
+
+    # =========================================================================
     # ETAP 3: BUDOWANIE ZAPYTAŃ DO DZIENNIKÓW SYSTEMOWYCH
     # =========================================================================
 
     @staticmethod
     def build_windows_4625_ps_query(last_fetch: datetime | None = None, max_initial: int = 30) -> str:
         """
-        TODO (Etap 3):
-        Zwraca zapytanie PowerShell (`Get-WinEvent`) pobierające zdarzenia `Event ID 4625` z dziennika `Security`
-        (niezależnie od wersji językowej Windows — przez indeksy XML/Properties zamiast polskich/angielskich etykiet)
-        i serializujące wynik do JSON (`ConvertTo-Json`) zgodnie z kontraktem w `miniSIEM_specyfikacja.md` (Sekcja 3.3).
+        Buduje zapytanie PowerShell (`Get-WinEvent`) pobierające zdarzenia `Event ID 4625`
+        (nieudane logowanie) z dziennika `Security` i zwracające wynik w formacie JSON.
+
+        Argument last_fetch jest None tylko podczas pierwszego pobierania logów, więc
+        wtedy używamy argumentu max_initial, żeby podać liczbę eventów zamiast daty początkowej.
+
+        Dlaczego parsujemy `[xml]$e.ToXml()` zamiast treści tekstowej `$e.Message`?
+        - Tekst `$e.Message` jest tłumaczony na język systemu Windows (po polsku „Nazwa konta”,
+          po angielsku „Account Name”), więc regex na tekście psuje się na innej wersji językowej.
+        - Atrybuty `<Data Name="TargetUserName">` i `<Data Name="IpAddress">` w XML zdarzenia
+          są zawsze po angielsku i niezależne od języka systemu oraz kolejności pól.
         """
-        _ = (last_fetch, max_initial)
-        raise NotImplementedError("TODO (Etap 3): Zaimplementuj LogCollector.build_windows_4625_ps_query.")
+        safe_max_initial = max(1, int(max_initial)) # Żeby max_initial mniejsze niż 1 nam nie popsuło zapytania.
+
+        if last_fetch is not None:
+            # Przyrostowe pobieranie: konwertujemy `last_fetch` do postaci ISO-8601 UTC i parsujemy
+            # w PowerShellu niezależnie od ustawień regionalnych (`InvariantCulture`) na czas lokalny Windowsa.
+            since_iso = LogCollector._ensure_utc(last_fetch).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            filter_init = (
+                f"$since = [DateTimeOffset]::Parse('{since_iso}', "
+                "[System.Globalization.CultureInfo]::InvariantCulture).LocalDateTime; "
+                "$filter = @{ LogName = 'Security'; Id = 4625; StartTime = $since }; "
+            )
+            # Limit bezpieczeństwa dla pojedynczej paczki przyrostowej (chroni pamięć przy dużym zalewie logów).
+            fetch_cmd = "$events = Get-WinEvent -FilterHashtable $filter -MaxEvents 500 -ErrorAction Stop"
+        else:
+            # Pierwsze uruchomienie (brak `last_fetch`): pobieramy co najwyżej `max_initial` najnowszych zdarzeń.
+            filter_init = "$filter = @{ LogName = 'Security'; Id = 4625 }; "
+            fetch_cmd = f"$events = Get-WinEvent -FilterHashtable $filter -MaxEvents {safe_max_initial} -ErrorAction Stop"
+
+        return (
+            f"{filter_init}"
+            # Rozróżniamy dwa przypadki wyjątków `Get-WinEvent`:
+            # - `NoMatchingEventsFound` oznacza po prostu brak nowych zdarzeń 4625 -> pusta tablica `@()` bez błędu,
+            # - każdy inny wyjątek (np. brak uprawnień Administratora do dziennika `Security`) rzucamy dalej (`throw`),
+            #   aby backend zwrócił operatorowi jasny komunikat zamiast cicho raportować 0 zdarzeń.
+            "try { "
+            f"  {fetch_cmd} "
+            "} catch [System.Exception] { "
+            # Tutaj $_ przechowuje przechwycony obiekt błędu.
+            # Nie używamy $_.Exception.Message, bo byłby on po polsku na polskim Windowsie.
+            "  if ($_.FullyQualifiedErrorId -like '*NoMatchingEventsFound*') { $events = @() } "
+            "  else { throw } "
+            "}; "
+            # Z każdego zdarzenia wyciągamy słownik `<EventData><Data Name="...">...</Data>` z XML
+            # i budujemy ustandaryzowany obiekt PowerShell z czasem w ISO-8601 UTC (`ToString('o')`).
+            "$results = @(foreach ($e in $events) { "
+            "  $xml = [xml]$e.ToXml(); "
+            "  $data = @{}; "
+            # Z każdego tagu <Data> wyciągamy jego nazwę i tekst ze żrodka tagu, i wrzucamy tę parę do słownika $data.
+            "  foreach ($d in $xml.Event.EventData.Data) { $data[$d.Name] = [string]$d.'#text' }; "
+            "  [pscustomobject]@{ "
+            "    timestamp = $e.TimeCreated.ToUniversalTime().ToString('o'); "
+            "    source_ip = $data['IpAddress']; "
+            "    target_user = $data['TargetUserName']; "
+            "    logon_type = $data['LogonType']; "
+            "    workstation = $data['WorkstationName']; "
+            "    status = $data['Status']; "
+            "    sub_status = $data['SubStatus']; "
+            "    record_id = $e.RecordId; "
+            "    machine_name = $e.MachineName "
+            "  } "
+            "}); "
+            # Wypisujemy JSON tylko wtedy, gdy znaleziono co najmniej 1 zdarzenie (dla 0 zdarzeń stdout zostaje puste).
+            # Nasze obiekty w $results mają głębokość równą 2, ale przyszłościowo ustawmy maksymalną na 4.
+            "if ($results.Count -gt 0) { $results | ConvertTo-Json -Depth 4 -Compress }"
+        )
 
     @staticmethod
     def build_linux_journalctl_args(last_fetch: datetime | None = None, use_sudo: bool = False) -> list[str]:
         """
-        TODO (Etap 3):
-        Zwraca listę argumentów wywołania `journalctl` (opcjonalnie z nieinteraktywnym `sudo -n`)
-        dla usług SSH i sudo w formacie JSON Lines (`-o json`, `--no-pager`) z filtrem czasu od `last_fetch` (UTC)
-        zgodnie z kontraktem w Sekcji 3.3 specyfikacji.
+        Buduje listę argumentów wywołania `journalctl` dla zdarzeń OpenSSH (`sshd`/`ssh`) oraz `sudo`.
+        - `--no-pager`: wyłącza interaktywny podgląd `less` (nie zawiesza procesu),
+        - `--utc`: wymusza interpretację parametru `--since` w strefie UTC niezależnie od strefy VM,
+        - `-o json`: wypisuje każdy wpis jako osobną linię JSON (JSON Lines) z dokładnym polem
+          `__REALTIME_TIMESTAMP` (mikrosekundy UTC) oraz niemodyfikowaną treścią `MESSAGE`,
+        - wielokrotne podanie tej samej nazwy pola `SYSLOG_IDENTIFIER=...` w `journalctl` działa jako
+          logiczne OR (`sshd` LUB `ssh` LUB `sudo`), unikając pułapki łączenia `-u` z innymi filtrami przez AND.
+        - `use_sudo=True` dopisuje nieinteraktywne `sudo -n` (nigdy nie czeka na użytkownika),
+          które albo wpuszcza od razu (jeśli ma się pozwolenie w /etc/sudoers), albo mówi, że potrzebujesz hasła.
         """
-        _ = (last_fetch, use_sudo)
-        raise NotImplementedError("TODO (Etap 3): Zaimplementuj LogCollector.build_linux_journalctl_args.")
+        args: list[str] = ["sudo", "-n"] if use_sudo else []
+
+        if last_fetch is not None:
+            # Przyrostowe pobieranie od czasu `last_fetch` w UTC (precyzyjne odcięcie mikrosekundowe
+            # wykonujemy dodatkowo po stronie Pythona w `collect_host_logs`).
+            since_value = LogCollector._ensure_utc(last_fetch).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            # Pierwsze uruchomienie: pobieramy zdarzenia z ostatnich 24 godzin.
+            since_value = "24 hours ago"
+
+        args.extend(
+            [
+                "journalctl",
+                "--no-pager",
+                "--utc",
+                "-o",
+                "json",
+                "--since",
+                since_value,
+                "SYSLOG_IDENTIFIER=sshd",
+                "SYSLOG_IDENTIFIER=ssh",
+                "SYSLOG_IDENTIFIER=sudo",
+            ]
+        )
+        return args
 
     @staticmethod
     def build_macos_log_args(last_fetch: datetime | None = None) -> list[str]:
         """
-        TODO (Etap 3 — wymagane w przypadku monitorowania maszyny MACOS):
-        Zwraca listę argumentów wywołania systemowego narzędzia dziennika zdarzeń macOS (`log show`)
-        dla usług uwierzytelniania (SSH / sudo) z filtrem czasu od `last_fetch`
-        zgodnie z kontraktem w Sekcji 3.3 specyfikacji.
+        Buduje listę argumentów narzędzia `log show` na systemie macOS dla procesów `sshd` i `sudo`
+        w formacie `--style syslog` z przyrostowym filtrem czasu od `last_fetch` (lub ostatnich 24h).
         """
-        _ = last_fetch
-        return []
+        args: list[str] = [
+            "log",
+            "show",
+            "--style",
+            "syslog",
+            "--predicate",
+            '(process == "sshd") || (process == "sudo")',
+        ]
+        if last_fetch is not None:
+            since_value = LogCollector._ensure_utc(last_fetch).strftime("%Y-%m-%d %H:%M:%S+0000")
+            args.extend(["--start", since_value])
+        else:
+            args.extend(["--last", "24h"])
+        return args
 
     # =========================================================================
     # ETAP 3: PARSOWANIE I PRZYROSTOWE POBIERANIE LOGÓW
@@ -420,25 +622,333 @@ class LogCollector:
     @staticmethod
     def parse_ssh_message(message: str, timestamp: datetime, raw_entry: str | None = None) -> dict | None:
         """
-        TODO (Etap 3):
-        Rozpoznaje incydent uwierzytelnienia SSH / sudo na podstawie `LINUX_PATTERNS`
-        i zwraca znormalizowany słownik 6 pól (Sekcja 3.3 specyfikacji) lub `None` dla wpisów nieistotnych.
+        Dopasowuje pojedynczy komunikat dziennika Linux/macOS do wzorców w `LINUX_PATTERNS`
+        (`FAILED_LOGIN`, `INVALID_USER`, `SUDO_USAGE`) i zwraca znormalizowany słownik 6 kluczy
+        zgodny z `EXPECTED_COLUMNS` w `LogAnalyzer`.
+        Dla wpisów informacyjnych (np. `Accepted password`, otwarcie/zamknięcie sesji) zwraca `None`.
         """
-        _ = (message, timestamp, raw_entry)
+        if not message or not message.strip():
+            return None
+
+        ts_utc = LogCollector._ensure_utc(timestamp)
+        # Jeśli wywołujący przekazał pełną, sformatowaną linię źródłową (`raw_entry`), zachowujemy ją jako dowód.
+        raw_log = raw_entry if raw_entry is not None else message
+
+        # 1. Odrzucenie hasła podczas logowania SSH (`Failed password for [invalid user] <user> from <ip>`).
+        failed_match = LogCollector.LINUX_PATTERNS["FAILED_LOGIN"].search(message)
+        if failed_match:
+            target_user = failed_match.group("user").strip()[:100]
+            source_ip = LogCollector._normalize_source_ip(failed_match.group("ip"))
+            summary = f"Nieudane logowanie SSH na konto '{target_user}' z adresu {source_ip}"
+            return {
+                "timestamp": ts_utc,
+                "source_ip": source_ip,
+                "alert_type": "FAILED_LOGIN",
+                "target_user": target_user,
+                "message": summary[:500],
+                "raw_log": raw_log,
+            }
+
+        # 2. Próba logowania SSH na nieistniejące konto (`Invalid user <user> from <ip>`).
+        invalid_match = LogCollector.LINUX_PATTERNS["INVALID_USER"].search(message)
+        if invalid_match:
+            target_user = invalid_match.group("user").strip()[:100]
+            source_ip = LogCollector._normalize_source_ip(invalid_match.group("ip"))
+            summary = f"Próba logowania SSH na nieistniejące konto '{target_user}' z adresu {source_ip}"
+            return {
+                "timestamp": ts_utc,
+                "source_ip": source_ip,
+                "alert_type": "INVALID_USER",
+                "target_user": target_user,
+                "message": summary[:500],
+                "raw_log": raw_log,
+            }
+
+        # 3. Wywołanie lub błąd autoryzacji polecenia `sudo` (brak sieciowego IP -> `"LOCAL_CONSOLE"`).
+        sudo_match = LogCollector.LINUX_PATTERNS["SUDO_USAGE"].search(message)
+        if sudo_match:
+            target_user = (sudo_match.group("user") or sudo_match.group("pam_user") or "unknown").strip()[:100]
+            details = (sudo_match.group("details") or sudo_match.group("pam_err") or "").strip()
+            details_lower = details.lower()
+
+            if (
+                "incorrect password" in details_lower
+                or "not in sudoers" in details_lower
+                or "authentication failure" in details_lower
+            ):
+                summary = f"Nieudana autoryzacja sudo dla użytkownika '{target_user}'"
+            else:
+                # Wyciągamy treść po `COMMAND=`, jeśli występuje, aby opis w tabeli był zwięzły i czytelny.
+                cmd_match = re.search(r"COMMAND=(.+)$", details)
+                if cmd_match:
+                    summary = f"Wywołanie sudo przez '{target_user}': {cmd_match.group(1).strip()}"
+                else:
+                    summary = f"Zdarzenie sudo dla użytkownika '{target_user}'"
+
+            return {
+                "timestamp": ts_utc,
+                "source_ip": "LOCAL_CONSOLE",
+                "alert_type": "SUDO_USAGE",
+                "target_user": target_user,
+                "message": summary[:500],
+                "raw_log": raw_log,
+            }
+
         return None
 
     @staticmethod
     def parse_windows_json_output(stdout: str) -> list[dict]:
         """
-        TODO (Etap 3):
-        Przetwarza wyjście JSON z `build_windows_4625_ps_query` (uwaga: PowerShell dla 1 rekordu zwraca
-        pojedynczy obiekt `{...}`, a dla wielu tablicę `[{...}, ...]`) na listę znormalizowanych
-        słowników 6 pól z kodem `"WIN_FAILED_LOGIN"` zgodnie z kontraktem w Sekcji 3.3 specyfikacji.
+        Przetwarza wyjście JSON zwrócone przez `build_windows_4625_ps_query` na listę znormalizowanych
+        słowników 6 kluczy z kodem `"WIN_FAILED_LOGIN"`.
+
+        Pułapka PowerShella `ConvertTo-Json`:
+        - gdy zdarzeń jest >= 2, PowerShell zwraca tablicę JSON `[{...}, {...}]`,
+        - gdy zdarzenie jest dokładnie 1, PowerShell zwraca pojedynczy obiekt JSON `{...}`.
+        Dlatego po `json.loads` jawnie sprawdzamy `isinstance(parsed, dict)` i opakowujemy go w listę `[parsed]`.
+        """
+
+        # Pierwszy warunek łapie None, a drugi tekst złożony wyłącznie z białych znaków.
+        if not stdout or not stdout.strip():
+            return []
+
+        try:
+            parsed = json.loads(stdout.strip())
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Błąd parsowania JSON z dziennika zdarzeń Windows: {exc}") from exc
+
+        if isinstance(parsed, dict):
+            items = [parsed]
+        elif isinstance(parsed, list):
+            # Odfiltrowujemy parsed ze śmieci typu null zamiast słownika.
+            items = [entry for entry in parsed if isinstance(entry, dict)]
+        else:
+            return []
+
+        records: list[dict] = []
+        # Dla bezpieczeństwa akceptujemy też bezpośrednie nazwy kluczy z Get-WinEvent / XML zdarzenia 4625.
+        for item in items:
+            # Używamy item.get(...) zamiast item[...], bo przy braku klucza to pierwsze nie rzuci błędu, tylko zwróci None.
+            raw_ts = item.get("timestamp") or item.get("TimeCreated")
+            ts_utc = LogCollector._parse_timestamp(raw_ts)
+
+            raw_ip = item.get("source_ip") or item.get("IpAddress") or item.get("ip_address")
+            # Zamieniamy raw_ip na string tylko jeśli nie jest None. Inaczej wrzucamy pierwotny None.
+            source_ip = LogCollector._normalize_source_ip(str(raw_ip) if raw_ip is not None else None)
+
+            raw_user = item.get("target_user") or item.get("TargetUserName") or item.get("username")
+            # "" jest wartością falsy, więc or wybrałby kolejną wartość.
+            target_user = (str(raw_user).strip() if raw_user is not None else "") or "unknown"
+            target_user = target_user[:100]
+
+            logon_type = str(item.get("logon_type") or item.get("LogonType") or "").strip()
+            logon_suffix = f" (LogonType={logon_type})" if logon_type else ""
+            summary = (
+                f"Nieudane logowanie Windows (Event ID 4625) na konto '{target_user}' "
+                f"z adresu {source_ip}{logon_suffix}"
+            )
+
+            # Zserializowany obiekt zdarzenia 4625 jako niemodyfikowany dowód w modalu `<dialog>`.
+            # Podajemy surowy log osobno mimo, że przed chwilą wyciągnęliśmy z niego kilka wartości.
+            # raw_log robi JSON-a z pythonowego słownika.
+            raw_log = json.dumps(item, ensure_ascii=False)
+
+            records.append(
+                {
+                    "timestamp": ts_utc,
+                    "source_ip": source_ip,
+                    "alert_type": "WIN_FAILED_LOGIN",
+                    "target_user": target_user,
+                    "message": summary[:500],
+                    "raw_log": raw_log,
+                }
+            )
+
+        return records
+
+    @staticmethod
+    def _parse_linux_journalctl_output(stdout: str) -> list[dict]:
+        """
+        Parsuje strumień JSON Lines (`journalctl -o json`) na listę znormalizowanych rekordów.
+        Każda niepusta linia stdout to osobny obiekt JSON z polami `MESSAGE`, `__REALTIME_TIMESTAMP`,
+        `SYSLOG_IDENTIFIER`, `_HOSTNAME` i `_PID`.
         """
         if not stdout or not stdout.strip():
             return []
-        _ = json
-        return []
+
+        # Linux zwraca JSON-y rozdzielone znakami "\n", a my je w Pythonie zamieniamy na listę słowników.
+        records: list[dict] = []
+        for line in stdout.splitlines():
+            clean_line = line.strip()
+            if not clean_line or not clean_line.startswith("{"):
+                continue
+
+            try:
+                entry = json.loads(clean_line)
+            except json.JSONDecodeError:
+                continue
+
+            if not isinstance(entry, dict):
+                continue
+
+            raw_message = entry.get("MESSAGE")
+            # Jeśli wpis w `journald` zawiera nie-UTF-8 bajty, `journalctl -o json` serializuje `MESSAGE` jako listę intów.
+            if isinstance(raw_message, list):
+                # Dla każdego elementu raw_message zostawiamy tylko 8 najmniej znaczących bitów (liczbę z zakresu 0-255).
+                message_text = bytes(int(b) & 0xFF for b in raw_message).decode("utf-8", errors="replace")
+            elif isinstance(raw_message, str):
+                message_text = raw_message
+            else:
+                continue
+
+            ts_utc = LogCollector._parse_timestamp(entry.get("__REALTIME_TIMESTAMP"))
+            host_label = str(entry.get("_HOSTNAME") or "linux")
+            ident = str(entry.get("SYSLOG_IDENTIFIER") or "syslog")
+            pid = str(entry.get("_PID") or "")
+            proc_tag = f"{ident}[{pid}]" if pid else ident
+            # Zwięzły, czytelny zapis linii dziennika systemowego z zachowaniem 100% oryginalnej treści `MESSAGE`.
+            raw_entry = f"{ts_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} {host_label} {proc_tag}: {message_text}"
+
+            # W Pythonie argumenty obowiązkowe przekuje się pozycyjnie, a opcjonalne - po nazwie.
+            # Tutaj akurat nie byłoby to konieczne, bo poniższa funkcja ma tylko jeden parametr z wartością domyślną,
+            # ale dobrą praktyką jest zawsze używanie nazw argumentów nieobowiązkowych.
+            parsed = LogCollector.parse_ssh_message(message_text, ts_utc, raw_entry=raw_entry)
+            if parsed is not None:
+                records.append(parsed)
+
+        return records
+
+    @staticmethod
+    def _parse_macos_log_output(stdout: str) -> list[dict]:
+        """Parsuje linie w formacie `--style syslog` zwrócone przez `log show` na systemie macOS."""
+        if not stdout or not stdout.strip():
+            return []
+
+        # Przykład wiersza `log show --style syslog`:
+        # `2026-12-23 20:15:30.123456+0100  0x123  Default  0x0  4182  0  sshd: Failed password for ...`
+        line_re = re.compile(
+            r"^(?P<ts>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{4}|Z)?)\s+.*?(?:sshd|sudo)(?:\[\d+\])?:\s*(?P<msg>.+)$"
+        )
+        records: list[dict] = []
+        for line in stdout.splitlines():
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+            match = line_re.match(clean_line)
+            if not match:
+                continue
+            # Zastępujemy pierwszą spację przez "T" w timestampie.
+            ts_str = match.group("ts").replace(" ", "T", 1)
+            # Zamiana strefy `+0100` na `+01:00` dla zgodności z `datetime.fromisoformat` w Python 3.10+.
+            ts_str = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", ts_str)
+            ts_utc = LogCollector._parse_timestamp(ts_str)
+            parsed = LogCollector.parse_ssh_message(match.group("msg"), ts_utc, raw_entry=clean_line)
+            if parsed is not None:
+                records.append(parsed)
+        return records
+
+    @staticmethod
+    def _is_permission_error(stderr: str) -> bool:
+        """Sprawdza, czy komunikat błędu z systemu operacyjnego wskazuje na brak uprawnień odczytu logów."""
+        low = (stderr or "").lower()
+        markers = (
+            "unauthorized",
+            "access is denied",
+            "odmowa dostępu",
+            "nieautoryzowan",
+            "insufficient permissions",
+            "not seeing messages",
+            "permission denied",
+            "privilege",
+        )
+        # Zwracamy prawdę, jeśli którykolwiek z powyższych markerów występuje w low.
+        return any(marker in low for marker in markers)
+
+    @staticmethod
+    def _collect_logs_via_session(
+        os_type: str,
+        mode: str,
+        since_utc: datetime | None,
+        ssh: RemoteClient | None = None,
+    ) -> list[dict]:
+        """Wykonuje właściwy odczyt i parsowanie dzienników dla ustalonego systemu i kanału (`LOCAL` lub `SSH`)."""
+        cmd_timeout = max(15, SSH_TIMEOUT)
+
+        if os_type == "WINDOWS":
+            ps_script = LogCollector.build_windows_4625_ps_query(last_fetch=since_utc)
+            if mode == "LOCAL":
+                stdout, stderr = LogCollector.run_local_powershell(ps_script, timeout=cmd_timeout)
+            else:
+                if ssh is None:
+                    raise ConnectionError("Brak aktywnej sesji SSH dla hosta Windows.")
+                # Dopuszczamy też możliwość połączenia po SSH ze zdalnym Windowsem.
+                stdout, stderr = ssh.run_ps(ps_script)
+                if stdout is None:
+                    raise RuntimeError(stderr or "Błąd zdalnego odczytu zdarzeń Windows 4625 przez SSH.")
+
+            if not stdout and stderr:
+                if LogCollector._is_permission_error(stderr):
+                    raise RuntimeError(
+                        "Brak uprawnień do odczytu dziennika 'Security' (Event ID 4625) — "
+                        f"uruchom terminal backendu jako Administrator. Szczegóły: {stderr}"
+                    )
+                # Na Windowsie każdy niepusty stderr przy pustym stdout oznacza realną awarię.
+                raise RuntimeError(f"Błąd odczytu dziennika zdarzeń Windows: {stderr}")
+
+            return LogCollector.parse_windows_json_output(stdout)
+
+        if os_type == "LINUX":
+            args = LogCollector.build_linux_journalctl_args(last_fetch=since_utc, use_sudo=False)
+            if mode == "LOCAL":
+                stdout, stderr = LogCollector.run_local_command(args, timeout=cmd_timeout)
+                # Jeśli lokalny użytkownik nie ma grupy `systemd-journal`/`adm`, próbujemy nieinteraktywnego `sudo -n`.
+                if not stdout and LogCollector._is_permission_error(stderr):
+                    sudo_args = LogCollector.build_linux_journalctl_args(last_fetch=since_utc, use_sudo=True)
+                    stdout, stderr = LogCollector.run_local_command(sudo_args, timeout=cmd_timeout)
+            else:
+                if ssh is None:
+                    raise ConnectionError("Brak aktywnej sesji SSH dla hosta Linux.")
+                # `shlex.join(args)` bezpiecznie cytuje argumenty zawierające spacje (np. `--since "2026-12-23 20:00:00"`).
+                # Jest to wymagane tylko podczas połączeń zdalnych, bo lokalnie subprocess.run nigdy nie rozbija spacji na osobne argumenty.
+                stdout, stderr = ssh.run(shlex.join(args))
+                if stdout is None:
+                    raise RuntimeError(stderr or "Błąd zdalnego odczytu journalctl przez SSH.")
+                if not stdout and LogCollector._is_permission_error(stderr):
+                    sudo_args = LogCollector.build_linux_journalctl_args(last_fetch=since_utc, use_sudo=True)
+                    # Tutaj nazywamy zmienne inaczej niż w LOCAL, bo ssh.run() może zwrócić None dla stdout.
+                    retry_out, retry_err = ssh.run(shlex.join(sudo_args))
+                    if retry_out is not None:
+                        stdout, stderr = retry_out, retry_err
+
+            # journalctl może na stderr wypisywać nieszkodliwe komunikaty informacyjne lub ostrzeżenia,
+            # więc aby zgłosić błąd wymagamy również LogCollector._is_permission_error(stderr) równe True.
+            if not stdout and stderr and LogCollector._is_permission_error(stderr):
+                raise RuntimeError(
+                    "Brak uprawnień do odczytu journalctl (dodaj użytkownika SSH do grupy `systemd-journal` "
+                    f"lub `adm`). Szczegóły: {stderr}"
+                )
+
+            return LogCollector._parse_linux_journalctl_output(stdout)
+
+        if os_type == "MACOS":
+            args = LogCollector.build_macos_log_args(last_fetch=since_utc)
+            if mode == "LOCAL":
+                stdout, stderr = LogCollector.run_local_command(args, timeout=cmd_timeout)
+            else:
+                if ssh is None:
+                    raise ConnectionError("Brak aktywnej sesji SSH dla hosta macOS.")
+                stdout, stderr = ssh.run(shlex.join(args))
+                if stdout is None:
+                    raise RuntimeError(stderr or "Błąd zdalnego odczytu dziennika macOS przez SSH.")
+
+            # log show może na stderr wypisywać nieszkodliwe komunikaty informacyjne lub ostrzeżenia.
+            # więc aby zgłosić błąd wymagamy również LogCollector._is_permission_error(stderr) równe True.
+            if not stdout and stderr and LogCollector._is_permission_error(stderr):
+                raise RuntimeError(f"Brak uprawnień do odczytu dziennika macOS: {stderr}")
+
+            return LogCollector._parse_macos_log_output(stdout)
+
+        raise RuntimeError(f"Nieobsługiwany system operacyjny maszyny: {os_type}")
 
     @staticmethod
     def collect_host_logs(
@@ -447,12 +957,59 @@ class LogCollector:
         ssh_client: RemoteClient | None = None,
     ) -> list[dict]:
         """
-        TODO (Etap 3):
         Pobiera przyrostowo zdarzenia bezpieczeństwa z maszyny `host` (`LOCAL` lub `SSH`,
-        odpowiednio dla `WINDOWS`, `LINUX`, `MACOS`) od czasu `last_fetch` i zwraca
-        znormalizowaną listę słowników zgodną z Sekcją 3.3 specyfikacji.
-        Wskazówka: przy wywołaniu zdalnym `RemoteClient.run(...)` łącz listę argumentów
-        za pomocą `shlex.join(args)`, aby bezpiecznie zachować argumenty ze spacjami.
+        odpowiednio dla `WINDOWS`, `LINUX`, `MACOS`) od czasu `last_fetch`.
+
+        Zwraca posortowaną chronologicznie listę znormalizowanych słowników o dokładnie 6 kluczach
+        (`timestamp`, `source_ip`, `alert_type`, `target_user`, `message`, `raw_log`).
+        Dodatkowe filtrowanie `timestamp > last_fetch` po stronie Pythona eliminuje duplikaty
+        wynikające z 1-sekundowej rozdzielczości parametru `--since` w `journalctl` i `>=` w `Get-WinEvent`.
         """
-        _ = (host, last_fetch, ssh_client)
-        return []
+        if not host.is_active:
+            return []
+
+        mode = (host.connection_mode or "LOCAL").upper()
+        os_type = (host.os_type or "LINUX").upper()
+        since_utc = LogCollector._ensure_utc(last_fetch) if last_fetch is not None else None
+
+        if mode == "LOCAL":
+            records = LogCollector._collect_logs_via_session(os_type, mode, since_utc)
+        elif mode == "SSH":
+            if ssh_client is not None:
+                # Gdy wywołujący przekazał gotową sesję (np. w testach), używamy jej bez zamykania.
+                if not ssh_client.is_connected:
+                    raise ConnectionError(
+                        ssh_client.last_error
+                        or f"Przekazana sesja SSH do {host.ip_address}:{host.ssh_port} nie jest aktywna."
+                    )
+                records = LogCollector._collect_logs_via_session(os_type, mode, since_utc, ssh=ssh_client)
+            else:
+                ssh_user = host.ssh_user or SSH_DEFAULT_USER
+                with RemoteClient(
+                    host=host.ip_address,
+                    user=ssh_user,
+                    port=host.ssh_port,
+                    password=SSH_PASSWORD,
+                    key_file=SSH_KEY_FILE,
+                    timeout=SSH_TIMEOUT,
+                ) as ssh:
+                    if not ssh.is_connected:
+                        raise ConnectionError(
+                            ssh.last_error
+                            or f"Nie udało się nawiązać połączenia SSH z {host.ip_address}:{host.ssh_port}."
+                        )
+                    records = LogCollector._collect_logs_via_session(os_type, mode, since_utc, ssh=ssh)
+        else:
+            raise RuntimeError(f"Nieobsługiwany tryb połączenia maszyny: {host.connection_mode}")
+
+        # Ścisłe odcięcie przyrostowe: przepuszczamy wyłącznie zdarzenia ściśle późniejsze niż `last_fetch`.
+        # Narzędzia systemowe zwykle obcinają timestampy do pełnych sekund, a poza tym sprawdzają one
+        # nierówność słabą (>=) zamiast ostrej (>).
+        if since_utc is not None:
+            records = [
+                rec for rec in records if LogCollector._ensure_utc(rec["timestamp"]) > since_utc
+            ]
+
+        # Sortujemy paczkę rosnąco po czasie wystąpienia zdarzenia przed zapisem do archiwum Parquet.
+        records.sort(key=lambda rec: rec["timestamp"])
+        return records
