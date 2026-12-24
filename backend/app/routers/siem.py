@@ -11,13 +11,14 @@ Główny router domenowy systemu miniSIEM (`app/routers/siem.py`).
 Kontrakty tras, schematów wejścia/wyjścia, kodów HTTP oraz autoryzacji znajdują się
 w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.4 oraz Etapy 1–4).
 """
+from datetime import timezone
 import paramiko
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_current_user, get_db
-from app.models.siem import Host, IPRegistry, utc_now
+from app.models.siem import Host, IPRegistry, LogArchive, LogSource, utc_now
 from app.models.user import User
 from app.schemas.siem import (
     HostCreate,
@@ -26,8 +27,10 @@ from app.schemas.siem import (
     IOCCreate,
     IOCResponse,
     IOCUpdate,
+    LogFetchResponse,
     TelemetryResponse,
 )
+from app.services.log_analyzer import LogAnalyzer
 from app.services.log_collector import LogCollector
 
 # Prefiks `/api` jest automatycznie doklejany przed każdą trasą w tym pliku (np. `/hosts` -> `/api/hosts`).
@@ -343,8 +346,8 @@ def delete_ioc(
 
 
 # =====================================================================
-# 3. TODO (Etapy 2–4): Telemetria, 6-etapowy potok ETL logów oraz odczyt alertów
-#    Autoryzacja `Depends(get_current_user)` (401 bez sesji) jest już egzekwowana na każdej trasie.
+# 3. Telemetria (Etap 2), potok ETL logów (Etap 3 + podpięcie Etapu 4) oraz alerty (Etap 4)
+#    Autoryzacja `Depends(get_current_user)` (401 bez sesji) jest egzekwowana na każdej trasie.
 # =====================================================================
 
 @router.get(
@@ -400,8 +403,16 @@ def get_host_telemetry(
         ) from exc
 
 
+# GET powinno być używane tylko jako operacja read-only (ze względów bezpieczeństwa).
+# Używamy tu POST zamiast GET, ponieważ ta operacja zmienia stan serwera:
+#  1. zapisuje nowy plik .parquet na dysku w backend/storage/,
+#  2. dodaje wpis w tabeli log_archives,
+#  3. tworzy/aktualizuje znacznik last_fetch w log_sources,
+#  4. (w Etapie 4) dopisuje wpisy do ip_registry i nowe alerty do tabeli alerts.
+# Poza tym nie jest idempotentna, bo logi pobieramy przyrostowo!
 @router.post(
     "/hosts/{host_id}/logs",
+    response_model=LogFetchResponse,
     status_code=status.HTTP_200_OK,
     tags=["Telemetry, Logs & Alerts"],
     summary="Uruchomienie przyrostowego pobrania logów, archiwizacji Parquet i korelacji pandas",
@@ -411,25 +422,111 @@ def collect_and_analyze_logs(
     db: Session = Depends(get_db),
     # Wymuszenie aktywnej sesji (ADMIN lub ANALYST) — brak sesji zwraca 401 Unauthorized.
     current_user: User = Depends(get_current_user),
-):
+) -> LogFetchResponse:
     """
-    TODO (Etap 3 i Etap 4 — Orkiestracja 6-etapowego potoku ETL i korelacji SOC):
-    Po dodaniu schematu podepnij `response_model=LogFetchResponse` i zrealizuj kolejno:
-      - Krok 1 (Etap 3): pobierz `Host` (404 jeśli brak) oraz odczytaj lub utwórz rekord `LogSource` (znacznik ostatniego odczytu `last_fetch`).
-      - Krok 2 (Etap 3): wywołaj `LogCollector.collect_host_logs(host, last_fetch, ssh_client)`
-                         (błędy SSH przechwytuj w `try ... except` -> HTTP 502/503).
-      - Krok 3 (Etap 3): jeśli pobrano >= 1 rekord, najpierw zapisz archiwum przez
-                         `LogAnalyzer.save_logs_to_parquet(records, host.id)`, dodaj wpis `LogArchive`
-                         i zaktualizuj `LogSource.last_fetch` na bieżący czas UTC.
-      - Kroki 4–5 (Etap 4): wywołaj `LogAnalyzer.analyze_parquet(db, host.id, filename)`
-                            (filtracja, reputacja `IPRegistry` oraz reguły korelacji SOC w `pandas`).
-      - Krok 6 (Etap 4): zapisz wygenerowane obiekty `Alert` w bazie (`db.commit()`) i zwróć
-                         `LogFetchResponse(host_id=..., fetched_records=..., archive_file=..., alerts_created=...)`.
+    Orkiestracja 6-etapowego potoku ETL i korelacji SOC dla wybranej maszyny:
+    - Krok 1 (Etap 3): pobranie obiektu `Host` (404 jeśli brak) oraz odczyt lub utworzenie rekordu
+      `LogSource` przechowującego znacznik ostatniego odczytu (`last_fetch`).
+    - Krok 2 (Etap 3): przyrostowy odczyt zdarzeń przez `LogCollector.collect_host_logs(...)`
+      z kontrolowaną obsługą błędów SSH/OS (HTTP 503 przy braku połączenia, HTTP 502 przy błędzie odczytu).
+    - Krok 3 (Etap 3): jeśli pobrano >= 1 rekord, NAJPIERW trwały zapis dowodu w pliku `.parquet`
+      (`LogAnalyzer.save_logs_to_parquet`), rejestracja w `LogArchive`, aktualizacja `LogSource.last_fetch`
+      i `db.commit()` — materiał dowodowy zostaje utrwalony przed uruchomieniem analizy.
+    - Kroki 4–6 (gotowy punkt podpięcia Etapu 4): wywołanie `LogAnalyzer.analyze_parquet(db, host.id, filename)`,
+      zapis wygenerowanych alertów w SQLite i zwrot podsumowania `LogFetchResponse`.
     """
-    _ = (host_id, db, current_user)
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Potok pobierania i analizy logów oczekuje na implementację w Etapie 3 i 4 (routers/siem.py).",
+    _ = current_user
+
+    # KROK 1: Pobranie maszyny (404 Not Found dla nieistniejącego `host_id`).
+    host = db.get(Host, host_id)
+    if not host:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nie znaleziono maszyny o ID={host_id}.",
+        )
+
+    # Pobranie stanu przyrostowego `LogSource` dla tej maszyny (relacja 1:1);
+    # przy pierwszym uruchomieniu tworzymy nowy wpis z `last_fetch=None`.
+    # Każdy host ma co najwyżej jeden pasujący wpis w LogSource.
+    log_source = db.scalars(
+        select(LogSource).where(LogSource.host_id == host.id)
+    ).first() # first() zwróci pierwszy (jedyny) pasujący wpisy albo None jeśli wynik jest pusty
+    if log_source is None:
+        log_source = LogSource(host_id=host.id, log_type="security", last_fetch=None)
+        # db.add sprawdza klasę argumentu i stąd wie, do jakiej tabeli ma wpisać rekord (dzięki __tablename__ w models/siem.py)
+        db.add(log_source)
+        # `flush()` nadaje obiektowi ID w bieżącej transakcji bez zamykania jej przed odczytem logów.
+        db.flush()
+
+    # KROK 2: Przyrostowe pobranie zdarzeń od czasu `log_source.last_fetch`.
+    try:
+        records = LogCollector.collect_host_logs(host, last_fetch=log_source.last_fetch)
+    except (ConnectionError, TimeoutError, paramiko.SSHException) as exc:
+        # HTTP 503 Service Unavailable — nie udało się nawiązać lub utrzymać sesji SSH z maszyną docelową.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Maszyna '{host.hostname}' ({host.ip_address}) jest niedostępna: {exc}",
+        ) from exc
+    except RuntimeError as exc:
+        # HTTP 502 Bad Gateway — błąd wykonania/uprawnień (np. brak uprawnień Administratora do dziennika
+        # Security Windows albo brak grupy `systemd-journal` na Linuksie) lub błędny format odpowiedzi OS.
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Błąd pobierania logów z maszyny '{host.hostname}': {exc}",
+        ) from exc
+
+    # Brak nowych zdarzeń od ostatniego pobrania — nie tworzymy pustego pliku `.parquet`.
+    if not records:
+        db.commit()  # Utrwala ewentualnie nowo utworzony rekord `LogSource`.
+        return LogFetchResponse(
+            host_id=host.id,
+            fetched_records=0,
+            archive_file=None,
+            alerts_created=0,
+        )
+
+    # KROK 3: Najpierw trwała archiwizacja dowodowa do Apache Parquet (przed jakąkolwiek analizą!).
+    try:
+        filename, record_count = LogAnalyzer.save_logs_to_parquet(records, host.id)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Błąd zapisu archiwum Parquet dla maszyny '{host.hostname}': {exc}",
+        ) from exc
+
+    # Rejestracja zapisanego pliku w tabeli `log_archives`, która przechowuje metadane plików .parquet.
+    archive = LogArchive(
+        host_id=host.id,
+        filename=filename,
+        record_count=record_count,
+    )
+    db.add(archive)
+
+    # Aktualizacja znacznika `last_fetch` na bieżący czas UTC (lub czas najnowszego zdarzenia,
+    # jeśli zegar maszyny zdalnej był minimalnie do przodu — zapobiega ponownemu pobraniu tych samych wpisów).
+    newest_record_ts = max(
+        rec["timestamp"]
+        if rec["timestamp"].tzinfo is not None
+        else rec["timestamp"].replace(tzinfo=timezone.utc)
+        for rec in records
+    )
+    log_source.last_fetch = max(utc_now(), newest_record_ts)
+    # Zapisujemy archiwum i `last_fetch` w SQLite PRZED uruchomieniem silnika korelacji z Etapu 4.
+    db.commit()
+
+    # KROKI 4–6 (gotowy punkt podpięcia Etapu 4):
+    # Do czasu implementacji `LogAnalyzer.analyze_parquet` metoda zwraca `[]`;
+    # po wdrożeniu Etapu 4 automatycznie utrwali wygenerowane obiekty `Alert` w tabeli `alerts`.
+    created_alerts = LogAnalyzer.analyze_parquet(db, host.id, filename)
+    if created_alerts:
+        db.add_all(created_alerts)
+        db.commit()
+
+    return LogFetchResponse(
+        host_id=host.id,
+        fetched_records=record_count,
+        archive_file=filename,
+        alerts_created=len(created_alerts),
     )
 
 
@@ -443,7 +540,7 @@ def list_alerts(
     # Parametry query stringu w URL: np. `/api/alerts?severity=CRITICAL&host_id=2`.
     # Domyślne `None` oznacza brak filtrowania po danym polu.
     # Query(...) z FastAPI to odpowiednik Field(...) z Pydantica, ale przeznaczony dla parametrów zapytania w adresie
-    # URL (query string), czyli wszystkiego, co stoi po znaku ? w adresie
+    # URL (query string), czyli wszystkiego, co stoi po znaku ? w adresie.
     severity: str | None = Query(default=None, description="Filtr poziomu: INFO, WARNING lub CRITICAL"),
     host_id: int | None = Query(default=None, description="Filtr identyfikatora maszyny"),
     db: Session = Depends(get_db),
