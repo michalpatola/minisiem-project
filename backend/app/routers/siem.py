@@ -538,9 +538,13 @@ def collect_and_analyze_logs(
         # Bez cofnięcia znacznika te zdarzenia nie zostałyby już nigdy przeanalizowane.
         log_source.last_fetch = previous_fetch
         db.commit()
+        # Podajemy tylko nazwę wyjątku, bo treść `SQLAlchemyError` zawiera zapytanie SQL razem z danymi z logów.
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Logi maszyny '{host.hostname}' zapisano w archiwum {filename}, ale analiza nie powiodła się: {exc}",
+            detail=(
+                f"Logi maszyny '{host.hostname}' zapisano w archiwum {filename}, "
+                f"ale analiza nie powiodła się ({type(exc).__name__})."
+            ),
         ) from exc
 
     return LogFetchResponse(

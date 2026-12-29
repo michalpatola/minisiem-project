@@ -182,20 +182,27 @@ class LogAnalyzer:
         # `~` to negacja maski logicznej w pandas: zostawiamy wiersze, które NIE należą do zbioru.
         events = df[~df["source_ip"].str.strip().str.upper().isin(IGNORED_LOCAL_SOURCES)]
 
-        # `INVALID_USER` pomijamy tylko wtedy, gdy ta sama para (IP, konto) ma w paczce również `FAILED_LOGIN`.
+        # Obie linie jednej próby mają ten sam port źródłowy (`... from <ip> port 54328`), więc po nim poznajemy,
+        # że dotyczą tego samego połączenia. Zachłanne `.*` wybiera ostatni `port` w linii, czyli ten dopisany
+        # przez `sshd`, a nie ewentualny tekst z loginu podanego przez atakującego.
+        ports = events["raw_log"].str.extract(r".*\bport (\d+)", expand=False).fillna("")
+        connections = list(zip(events["source_ip"], events["target_user"], ports, strict=True))
+        # `INVALID_USER` pomijamy tylko wtedy, gdy to samo połączenie ma również `FAILED_LOGIN`.
         # Samo `INVALID_USER` (np. skaner, który nie wysłał hasła) nadal liczy się jako próba.
-        failed = events[events["alert_type"] == "FAILED_LOGIN"]
-        failed_pairs = set(zip(failed["source_ip"], failed["target_user"], strict=True))
+        failed_connections = {
+            connection
+            for connection, alert_type in zip(connections, events["alert_type"], strict=True)
+            if alert_type == "FAILED_LOGIN"
+        }
         is_duplicate = [
-            alert_type == "INVALID_USER" and (source_ip, target_user) in failed_pairs
-            for alert_type, source_ip, target_user in zip(
-                events["alert_type"], events["source_ip"], events["target_user"], strict=True
-            )
+            alert_type == "INVALID_USER" and connection in failed_connections
+            for connection, alert_type in zip(connections, events["alert_type"], strict=True)
         ]
         events = events[~pd.Series(is_duplicate, index=events.index, dtype=bool)]
 
         # `ignore_index=True` nadaje nową numerację 0, 1, 2, ..., dzięki czemu każdy wiersz ma unikalny indeks.
-        return events.sort_values("timestamp", ignore_index=True)
+        # `kind="stable"` zachowuje kolejność z dziennika dla zdarzeń o identycznym czasie.
+        return events.sort_values("timestamp", ignore_index=True, kind="stable")
 
     @staticmethod
     def _find_attack_series(ip_attempts: pd.DataFrame, threshold: int) -> list[tuple[pd.DataFrame, int]]:
@@ -338,10 +345,12 @@ class LogAnalyzer:
             brute_force_series = LogAnalyzer._find_attack_series(attempts, BRUTE_FORCE_THRESHOLD)
             privileged_series = LogAnalyzer._find_attack_series(privileged_attempts, PRIVILEGED_ATTEMPT_THRESHOLD)
 
-            # Numery wierszy, które trafiły do którejś serii - nie tworzymy dla nich osobnych alertów.
-            covered = {
-                row_id for series_events, _ in brute_force_series + privileged_series for row_id in series_events.index
-            }
+            # Numery wierszy ujętych już w alertach zbiorczych - nie tworzymy dla nich osobnych alertów.
+            brute_force_ids = {row_id for series_events, _ in brute_force_series for row_id in series_events.index}
+            privileged_ids = {row_id for series_events, _ in privileged_series for row_id in series_events.index}
+            # Próba na konto uprzywilejowane nie może zniknąć w zbiorczym `BRUTE_FORCE`, dlatego pomijamy ją
+            # tylko wtedy, gdy obejmuje ją zbiorczy `PRIVILEGED_ACCOUNT_ATTACK`.
+            covered = (brute_force_ids - set(privileged_attempts.index)) | privileged_ids
 
             # Pojedyncze zdarzenia poniżej progów korelacji.
             for row_id, event in ip_events.iterrows():
