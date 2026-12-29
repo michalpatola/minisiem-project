@@ -10,12 +10,14 @@ Rola w architekturze miniSIEM (warstwa Archive + Correlate):
 Szczegółowe wymagania bezpieczeństwa i reguły detekcji incydentów znajdują się w dokumencie
 `miniSIEM_specyfikacja.md` (Sekcja 3.3, Etap 3 oraz Etap 4).
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import pandas as pd  # Analiza tabelaryczna i ruchome okna czasowe (`groupby().rolling()`)
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import STORAGE_DIR  # Bezwzględna, zkanonizowana ścieżka katalogu `backend/storage/`
+from app.models.siem import Alert, IPRegistry, utc_now
 
 # Obowiązkowy schemat 6 kolumn każdego pliku `.parquet` — spójny z wyjściem `LogCollector.collect_host_logs`.
 EXPECTED_COLUMNS: list[str] = [
@@ -39,6 +41,8 @@ CROSS_HOST_WINDOW_MINUTES: int = 30
 # Wartości oznaczające zdarzenia bez źródła sieciowego — odrzucane przed korelacją IP,
 # żeby nie zaśmiecały `ip_registry` i nie wywoływały fałszywych alarmów sieciowych.
 IGNORED_LOCAL_SOURCES: set[str] = {"", "-", "LOCAL", "LOCAL_CONSOLE"}
+# Kody zdarzeń liczone jako nieudane próby logowania w Regułach 1 i 2 (`SUDO_USAGE` nie jest próbą logowania).
+FAILED_LOGIN_TYPES: set[str] = {"FAILED_LOGIN", "INVALID_USER", "WIN_FAILED_LOGIN"}
 
 
 class LogAnalyzer:
@@ -160,26 +164,235 @@ class LogAnalyzer:
 
         return df
 
+    # =========================================================================
+    # ETAP 4: FUNKCJE POMOCNICZE KORELACJI SOC
+    # =========================================================================
+
     @staticmethod
-    def analyze_parquet(db: Session, host_id: int, filename: str) -> list:
+    def _prepare_events(df: pd.DataFrame) -> pd.DataFrame:
         """
-        TODO (Etap 4 — Wielowarstwowa korelacja SOC w `pandas`):
-        Analizuje zapisany plik `.parquet` zgodnie z regułami Etapu 4 w `miniSIEM_specyfikacja.md`:
-        - filtrowanie `IGNORED_LOCAL_SOURCES` i korelacja reputacji IP z `IPRegistry`,
-        - detekcja `BRUTE_FORCE` w ruchomym oknie czasowym (`BRUTE_FORCE_WINDOW_MINUTES`, `BRUTE_FORCE_THRESHOLD`),
-        - ochrona kont uprzywilejowanych (`PRIVILEGED_USERS`, `PRIVILEGED_ATTEMPT_THRESHOLD`),
-        - korelacja międzyhostowa (`CROSS_HOST_WINDOW_MINUTES`) z automatyczną blokadą IP (`BANNED`).
-        Zwraca listę obiektów ORM `Alert` gotowych do zapisu w bazie danych.
+        Przygotowuje ramkę do korelacji adresów IP:
+        - odrzuca zdarzenia bez źródła sieciowego (`IGNORED_LOCAL_SOURCES`),
+        - usuwa podwójne wpisy tej samej próby SSH: dla nieistniejącego konta `sshd` zapisuje najpierw
+          `Invalid user bob from ...`, a po odrzuceniu hasła `Failed password for invalid user bob from ...`.
+          Bez tego już 3 próby dawałyby 6 zdarzeń i fałszywy `BRUTE_FORCE`,
+        - sortuje wiersze chronologicznie (wymóg `.rolling(..., on="timestamp")`).
+        Pominięte wiersze nie giną, bo komplet zdarzeń jest już zapisany w pliku `.parquet`.
         """
-        _ = (
-            db,
-            host_id,
-            filename,
-            BRUTE_FORCE_THRESHOLD,
-            BRUTE_FORCE_WINDOW_MINUTES,
-            PRIVILEGED_USERS,
-            PRIVILEGED_ATTEMPT_THRESHOLD,
-            CROSS_HOST_WINDOW_MINUTES,
-            IGNORED_LOCAL_SOURCES,
+        # `~` to negacja maski logicznej w pandas: zostawiamy wiersze, które NIE należą do zbioru.
+        events = df[~df["source_ip"].str.strip().str.upper().isin(IGNORED_LOCAL_SOURCES)]
+
+        # `INVALID_USER` pomijamy tylko wtedy, gdy ta sama para (IP, konto) ma w paczce również `FAILED_LOGIN`.
+        # Samo `INVALID_USER` (np. skaner, który nie wysłał hasła) nadal liczy się jako próba.
+        failed = events[events["alert_type"] == "FAILED_LOGIN"]
+        failed_pairs = set(zip(failed["source_ip"], failed["target_user"], strict=True))
+        is_duplicate = [
+            alert_type == "INVALID_USER" and (source_ip, target_user) in failed_pairs
+            for alert_type, source_ip, target_user in zip(
+                events["alert_type"], events["source_ip"], events["target_user"], strict=True
+            )
+        ]
+        events = events[~pd.Series(is_duplicate, index=events.index, dtype=bool)]
+
+        # `ignore_index=True` nadaje nową numerację 0, 1, 2, ..., dzięki czemu każdy wiersz ma unikalny indeks.
+        return events.sort_values("timestamp", ignore_index=True)
+
+    @staticmethod
+    def _find_attack_series(ip_attempts: pd.DataFrame, threshold: int) -> list[tuple[pd.DataFrame, int]]:
+        """
+        Wyszukuje serie prób z jednego IP, w których w ruchomym oknie 5 minut wystąpiło co najmniej `threshold` prób.
+        Zwraca listę krotek `(wiersze_serii, największa_liczba_prób_w_oknie)`.
+
+        Przykład dla progu 5: próby o 10:00, 10:01, 10:02, 10:03, 10:04 i 18:00 dają jedną serię
+        (pierwsze 5 wierszy), a próba z 18:00 zostaje pojedynczym zdarzeniem.
+        """
+        if ip_attempts.empty:
+            return []
+
+        window = pd.Timedelta(minutes=BRUTE_FORCE_WINDOW_MINUTES)
+        # Pomocnicza kolumna liczbowa: suma jedynek w oknie to liczba prób w tym oknie.
+        # `rolling` liczy dla każdego wiersza okno 5 minut kończące się na jego czasie.
+        rolling_sum = ip_attempts.assign(attempt=1).rolling(window, on="timestamp")["attempt"].sum()
+        # `rolling` z parametrem `on` może zmienić indeks wyniku na czas, dlatego przywracamy numery wierszy.
+        counts = pd.Series(rolling_sum.to_numpy(), index=ip_attempts.index)
+
+        # `hits` to wiersze, przy których próg był już osiągnięty.
+        hits = ip_attempts[counts >= threshold]
+        # Przerwa dłuższa niż okno rozpoczyna nową serię (`cumsum` numeruje je kolejno 0, 1, 2, ...).
+        series_ids = (hits["timestamp"].diff() > window).cumsum()
+
+        series: list[tuple[pd.DataFrame, int]] = []
+        for _, series_hits in hits.groupby(series_ids):
+            # Do serii należą też próby sprzed osiągnięcia progu, które mieściły się w pierwszym oknie.
+            start = series_hits["timestamp"].iloc[0] - window
+            end = series_hits["timestamp"].iloc[-1]
+            in_series = (ip_attempts["timestamp"] > start) & (ip_attempts["timestamp"] <= end)
+            series.append((ip_attempts[in_series], int(counts.loc[series_hits.index].max())))
+        return series
+
+    @staticmethod
+    def _get_or_create_ioc(db: Session, source_ip: str) -> IPRegistry:
+        """
+        Zwraca wpis adresu z Rejestru Reputacji IP i odświeża jego `last_seen`.
+        Nowy adres dostaje automatycznie status `UNKNOWN`.
+        """
+        ioc = db.scalars(select(IPRegistry).where(IPRegistry.ip_address == source_ip)).first()
+        if ioc is None:
+            ioc = IPRegistry(ip_address=source_ip, status="UNKNOWN")
+            db.add(ioc)
+        ioc.last_seen = utc_now()
+        return ioc
+
+    @staticmethod
+    def _find_cross_host_event(
+        db: Session, host_id: int, source_ip: str, ip_events: pd.DataFrame
+    ) -> pd.Series | None:
+        """
+        Zwraca najnowsze zdarzenie z paczki, które dzieli maks. 30 minut od alertu z tego samego IP
+        na INNEJ maszynie (`Alert.host_id != host_id`), albo `None`, jeśli takiego nie ma.
+
+        Porównujemy czasy zdarzeń, a nie czas kliknięcia „Pobierz i analizuj logi”, i to w obie strony,
+        bo logi maszyny zaatakowanej jako pierwsza mogą zostać pobrane jako drugie.
+        """
+        window = timedelta(minutes=CROSS_HOST_WINDOW_MINUTES)
+        stmt = select(Alert.timestamp).where(
+            Alert.source_ip == source_ip,
+            Alert.host_id != host_id,
+            Alert.timestamp >= ip_events["timestamp"].iloc[0].to_pydatetime() - window,
+            Alert.timestamp <= ip_events["timestamp"].iloc[-1].to_pydatetime() + window,
         )
-        return []
+        # SQLite nie przechowuje strefy czasowej, więc `utc=True` przywraca ją przed porównaniem.
+        other_times = pd.to_datetime(list(db.scalars(stmt).all()), utc=True)
+        if other_times.empty:
+            return None
+
+        is_close = ip_events["timestamp"].apply(lambda ts: bool((abs(other_times - ts) <= window).any()))
+        matching = ip_events[is_close]
+        return None if matching.empty else matching.iloc[-1]
+
+    @staticmethod
+    def _build_alert(
+        host_id: int,
+        event: pd.Series,
+        severity: str,
+        alert_type: str | None = None,
+        message: str | None = None,
+    ) -> Alert:
+        """
+        Buduje obiekt ORM `Alert` na podstawie wiersza ramki (`raw_log` przepisujemy bez zmian jako dowód).
+        Bez podanego `alert_type` i `message` zachowuje pierwotny kod i opis z kolektora.
+        """
+        return Alert(
+            host_id=host_id,
+            timestamp=event["timestamp"].to_pydatetime(),
+            alert_type=alert_type or event["alert_type"],
+            source_ip=event["source_ip"],
+            target_user=event["target_user"][:100],
+            severity=severity,
+            message=(message or event["message"])[:500],
+            raw_log=event["raw_log"],
+        )
+
+    # =========================================================================
+    # ETAP 4: SILNIK KORELACJI SOC
+    # =========================================================================
+
+    @staticmethod
+    def analyze_parquet(db: Session, host_id: int, filename: str) -> list[Alert]:
+        """
+        Analizuje zapisany plik `.parquet` i zwraca listę obiektów ORM `Alert` gotowych do zapisu w bazie.
+
+        Dla każdego sieciowego adresu `source_ip`:
+        1. Reputacja: `TRUSTED` nie generuje alertów, `UNKNOWN` daje `WARNING`, a `BANNED` od razu `CRITICAL`.
+        2. Reguła 3 (`CROSS_HOST_ATTACK`): aktywność na innej maszynie w 30 minut -> `CRITICAL` + status `BANNED`.
+        3. Reguła 1 (`BRUTE_FORCE`): min. 5 nieudanych prób w ruchomym oknie 5 minut -> `CRITICAL`.
+        4. Reguła 2 (`PRIVILEGED_ACCOUNT_ATTACK`): min. 3 próby na konta uprzywilejowane w 5 minut -> `CRITICAL`.
+        5. Zdarzenia spoza wykrytych serii dostają osobne alerty z poziomem wynikającym z reputacji.
+
+        Seria prób daje jeden zbiorczy alert zamiast osobnego wiersza dla każdej próby.
+        Metoda nie wykonuje `db.commit()` - zmiany w `ip_registry` i alerty zapisuje razem endpoint.
+        """
+        events = LogAnalyzer._prepare_events(LogAnalyzer.load_logs_from_parquet(filename))
+
+        alerts: list[Alert] = []
+        # `groupby` dzieli ramkę na osobne części dla każdego IP, więc próby różnych adresów nigdy się nie sumują.
+        for source_ip, ip_events in events.groupby("source_ip"):
+            ioc = LogAnalyzer._get_or_create_ioc(db, source_ip)
+            if ioc.status == "TRUSTED":
+                continue
+
+            # Korelację międzyhostową sprawdzamy przed resztą reguł, bo ban podnosi poziom pozostałych alertów.
+            cross_host_event = LogAnalyzer._find_cross_host_event(db, host_id, source_ip, ip_events)
+            if cross_host_event is not None and ioc.status != "BANNED":
+                ioc.status = "BANNED"
+                reason = "Automatyczna blokada: atak na więcej niż jedną maszynę"
+                # Notatkę administratora zachowujemy, a powód blokady dopisujemy za nią (limit kolumny to 255 znaków).
+                ioc.notes = (f"{ioc.notes} | {reason}" if ioc.notes else reason)[:255]
+
+            severity = "CRITICAL" if ioc.status == "BANNED" else "WARNING"
+
+            attempts = ip_events[ip_events["alert_type"].isin(FAILED_LOGIN_TYPES)]
+            is_privileged = attempts["target_user"].str.strip().str.lower().isin(PRIVILEGED_USERS)
+            privileged_attempts = attempts[is_privileged]
+
+            brute_force_series = LogAnalyzer._find_attack_series(attempts, BRUTE_FORCE_THRESHOLD)
+            privileged_series = LogAnalyzer._find_attack_series(privileged_attempts, PRIVILEGED_ATTEMPT_THRESHOLD)
+
+            # Numery wierszy, które trafiły do którejś serii - nie tworzymy dla nich osobnych alertów.
+            covered = {
+                row_id for series_events, _ in brute_force_series + privileged_series for row_id in series_events.index
+            }
+
+            # Pojedyncze zdarzenia poniżej progów korelacji.
+            for row_id, event in ip_events.iterrows():
+                if row_id in covered:
+                    continue
+                if row_id in privileged_attempts.index:
+                    alerts.append(
+                        LogAnalyzer._build_alert(
+                            host_id,
+                            event,
+                            severity,
+                            "PRIVILEGED_ACCOUNT_ATTACK",
+                            f"Próba logowania na konto uprzywilejowane '{event['target_user']}' z IP {source_ip}",
+                        )
+                    )
+                else:
+                    alerts.append(LogAnalyzer._build_alert(host_id, event, severity))
+
+            # Alerty zbiorcze: czas, konto i `raw_log` pochodzą z ostatniej próby w serii (`iloc[-1]`).
+            for series_events, count in privileged_series:
+                alerts.append(
+                    LogAnalyzer._build_alert(
+                        host_id,
+                        series_events.iloc[-1],
+                        "CRITICAL",
+                        "PRIVILEGED_ACCOUNT_ATTACK",
+                        f"Wykryto atak na konta uprzywilejowane: {count} nieudanych prób logowania "
+                        f"w oknie {BRUTE_FORCE_WINDOW_MINUTES} min z IP {source_ip}",
+                    )
+                )
+            for series_events, count in brute_force_series:
+                alerts.append(
+                    LogAnalyzer._build_alert(
+                        host_id,
+                        series_events.iloc[-1],
+                        "CRITICAL",
+                        "BRUTE_FORCE",
+                        f"Wykryto atak Brute-Force: {count} nieudanych prób logowania "
+                        f"w oknie {BRUTE_FORCE_WINDOW_MINUTES} min z IP {source_ip}",
+                    )
+                )
+            if cross_host_event is not None:
+                alerts.append(
+                    LogAnalyzer._build_alert(
+                        host_id,
+                        cross_host_event,
+                        "CRITICAL",
+                        "CROSS_HOST_ATTACK",
+                        f"Wykryto atak międzyhostowy: IP {source_ip} zaatakowało więcej niż jedną maszynę "
+                        f"w ciągu {CROSS_HOST_WINDOW_MINUTES} min (adres ma status BANNED)",
+                    )
+                )
+
+        return alerts
