@@ -377,8 +377,8 @@ class LogAnalyzer:
                         series_events.iloc[-1],
                         "CRITICAL",
                         "PRIVILEGED_ACCOUNT_ATTACK",
-                        f"Wykryto atak na konta uprzywilejowane: {count} nieudanych prób logowania "
-                        f"w oknie {BRUTE_FORCE_WINDOW_MINUTES} min z IP {source_ip}",
+                        f"Wykryto atak na konta uprzywilejowane: liczba nieudanych prób logowania "
+                        f"w oknie {BRUTE_FORCE_WINDOW_MINUTES} min: {count} (IP {source_ip})",
                     )
                 )
             for series_events, count in brute_force_series:
@@ -388,8 +388,8 @@ class LogAnalyzer:
                         series_events.iloc[-1],
                         "CRITICAL",
                         "BRUTE_FORCE",
-                        f"Wykryto atak Brute-Force: {count} nieudanych prób logowania "
-                        f"w oknie {BRUTE_FORCE_WINDOW_MINUTES} min z IP {source_ip}",
+                        f"Wykryto atak Brute-Force: liczba nieudanych prób logowania "
+                        f"w oknie {BRUTE_FORCE_WINDOW_MINUTES} min: {count} (IP {source_ip})",
                     )
                 )
             if cross_host_event is not None:
