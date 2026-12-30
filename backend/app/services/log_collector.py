@@ -42,30 +42,33 @@ class LogCollector:
     """
 
     # Skompilowane wyrażenia regularne (Etap 3) dla komunikatów OpenSSH (`sshd`) oraz `sudo`.
-    # Kolejność kluczy ma znaczenie: najpierw dopasowujemy `FAILED_LOGIN` (które zawiera opcjonalne
-    # `invalid user`), a dopiero potem `INVALID_USER` (z wielkiej litery `Invalid user`), dzięki czemu
-    # linia `Failed password for invalid user ...` nigdy nie zostanie błędnie sklasyfikowana jako `INVALID_USER`.
-    # Użycie `\S+` dla `(?P<user>...)` celowo akceptuje nietypowe znaki w nazwie konta - w tym testowy
-    # payload XSS `<img_src=x_onerror=alert(1)>` wysyłany przez `tools/trigger_ssh_events.py --test-html-login`.
+    # Kotwice `^` i `$` oraz zachłanne `.*` dla `(?P<user>...)` rozwiązują trzy problemy naraz:
+    # 1) akceptują spacje i nietypowe znaki w loginie (np. `foo bar` oraz payload XSS `<img_src=x_onerror=alert(1)>`),
+    # 2) chronią przed podszyciem się pod cudze IP (Log Injection / IP Spoofing): dla loginu `x from 10.0.0.1`
+    #    zachłanne `.*` pochłania fałszywe `from 10.0.0.1`, więc `(?P<ip>\S+)` bierze dopiero OSTATNIE `from <ip>`
+    #    dopisane przez `sshd` na końcu linii (kluczowe, bo Etap 4 automatycznie banuje to IP!),
+    # 3) kotwica `^` gwarantuje, że wzorzec `FAILED_LOGIN` nie dopasuje się w środku linii `Invalid user ...`.
     #
     # Bardziej zaawansowane elementy składni regex:
+    # ^ i $ - Początek i koniec linii (kotwice wymuszające dopasowanie całego komunikatu).
     # \s - Dowolny biały znak.
     # \S - Dowolny znak niebędący spacją.
-    # *? - leniwy kwantyfikator * - dopasuj jak najmniej znaków, żeby zatrzymać się przy pierwszym napotkanym następnym elemencie
-    # (zamiast zachłannie do końca linii).
+    # \d+ - Jedna lub więcej cyfr (np. numer portu TCP).
+    # .* - Zachłanny kwantyfikator * - dopasuj jak najwięcej znaków (aż do ostatniego `from <ip>` na końcu linii).
+    # *? - Leniwy kwantyfikator * - dopasuj jak najmniej znaków, żeby zatrzymać się przy pierwszym napotkanym następnym elemencie.
     # (?P<nazwa>...) - Nazwana grupa przechwytująca.
     # (?:...) - Grupa nieprzechwytująca.
     # \b - Granica słowa.
     LINUX_PATTERNS: dict[str, re.Pattern[str]] = {
         # Odrzucenie hasła podczas logowania SSH (zarówno dla istniejących kont, np. `root`,
-        # jak i nieistniejących, np. `Failed password for invalid user <user> from <ip> port ...`).
+        # jak i nieistniejących, np. `Failed password for invalid user <user> from <ip> port <nr> ssh2`).
         "FAILED_LOGIN": re.compile(
-            r"Failed password for (?:invalid user )?(?P<user>\S+) from (?P<ip>\S+)"
+            r"^Failed password for (?:invalid user )?(?P<user>.*) from (?P<ip>\S+) port \d+(?: ssh2)?\s*$"
         ),
-        # Próba logowania SSH na nieistniejące konto (`Invalid user <user> from <ip> port ...`).
-        # Wymóg `from (?P<ip>\S+)` odfiltrowuje pomocnicze wpisy bez IP (np. `input_userauth_request`).
+        # Próba logowania SSH na nieistniejące konto (`Invalid user <user> from <ip> [port <nr>]`).
+        # Kotwica `^`, zachłanne `.*` i koniec linii `$` biorą ostatnie `from <ip>` i odfiltrowują wpisy bez IP.
         "INVALID_USER": re.compile(
-            r"\bInvalid user (?P<user>\S+) from (?P<ip>\S+)"
+            r"^Invalid user (?P<user>.*) from (?P<ip>\S+)(?: port \d+)?\s*$"
         ),
         # Wywołanie lub odrzucenie autoryzacji polecenia `sudo`:
         # 1) standardowy wiersz `sudo`: ` vagrant : TTY=pts/0 ; ... ; COMMAND=/usr/bin/id` lub błąd hasła/sudoers
@@ -637,7 +640,7 @@ class LogCollector:
         # 1. Odrzucenie hasła podczas logowania SSH (`Failed password for [invalid user] <user> from <ip>`).
         failed_match = LogCollector.LINUX_PATTERNS["FAILED_LOGIN"].search(message)
         if failed_match:
-            target_user = failed_match.group("user").strip()[:100]
+            target_user = (failed_match.group("user").strip() or "unknown")[:100]
             source_ip = LogCollector._normalize_source_ip(failed_match.group("ip"))
             summary = f"Nieudane logowanie SSH na konto '{target_user}' z adresu {source_ip}"
             return {
@@ -652,7 +655,7 @@ class LogCollector:
         # 2. Próba logowania SSH na nieistniejące konto (`Invalid user <user> from <ip>`).
         invalid_match = LogCollector.LINUX_PATTERNS["INVALID_USER"].search(message)
         if invalid_match:
-            target_user = invalid_match.group("user").strip()[:100]
+            target_user = (invalid_match.group("user").strip() or "unknown")[:100]
             source_ip = LogCollector._normalize_source_ip(invalid_match.group("ip"))
             summary = f"Próba logowania SSH na nieistniejące konto '{target_user}' z adresu {source_ip}"
             return {

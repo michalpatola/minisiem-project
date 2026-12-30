@@ -459,6 +459,9 @@ def collect_and_analyze_logs(
         db.flush()
 
     # KROK 2: Przyrostowe pobranie zdarzeń od czasu `log_source.last_fetch`.
+    # Zapamiętujemy czas UTC PRZED startem odczytu, aby nie zgubić zdarzeń,
+    # które pojawią się na monitorowanej maszynie w trakcie wykonywania zapytania SSH / PowerShella.
+    fetch_started_at = utc_now()
     try:
         records = LogCollector.collect_host_logs(host, last_fetch=log_source.last_fetch)
     except (ConnectionError, TimeoutError, paramiko.SSHException) as exc:
@@ -502,15 +505,17 @@ def collect_and_analyze_logs(
     )
     db.add(archive)
 
-    # Aktualizacja znacznika `last_fetch` na bieżący czas UTC (lub czas najnowszego zdarzenia,
-    # jeśli zegar maszyny zdalnej był minimalnie do przodu — zapobiega ponownemu pobraniu tych samych wpisów).
+    # Aktualizacja znacznika `last_fetch` na czas sprzed rozpoczęcia odczytu (lub czas najnowszego
+    # pobranego zdarzenia, jeśli pojawiło się tuż po starcie pobierania albo zegar VM był minimalnie
+    # do przodu). Dzięki użyciu `fetch_started_at` zamiast `utc_now()` po odczycie nie gubimy zdarzeń,
+    # które napłynęły w trakcie trwania zapytania, a jednocześnie nie dublujemy już pobranych wpisów.
     newest_record_ts = max(
         rec["timestamp"]
         if rec["timestamp"].tzinfo is not None
         else rec["timestamp"].replace(tzinfo=timezone.utc)
         for rec in records
     )
-    log_source.last_fetch = max(utc_now(), newest_record_ts)
+    log_source.last_fetch = max(fetch_started_at, newest_record_ts)
     # Zapisujemy archiwum i `last_fetch` w SQLite PRZED uruchomieniem silnika korelacji z Etapu 4.
     db.commit()
 
