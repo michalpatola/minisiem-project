@@ -521,11 +521,18 @@ class LogCollector:
             fetch_cmd = f"$events = Get-WinEvent -FilterHashtable $filter -MaxEvents {safe_max_initial} -ErrorAction Stop"
 
         return (
+            # Jawna weryfikacja uprawnień do dziennika `Security` PRZED filtrowaniem po ID 4625.
+            # Dlaczego? W PowerShell 5.1 samo `Get-WinEvent -FilterHashtable @{ LogName='Security'; Id=4625 }`
+            # uruchamiane bez uprawnień Administratora (niepodniesione UAC) potrafi zwrócić mylący błąd
+            # `NoMatchingEventsFound` zamiast `UnauthorizedAccessException`, co wcześniej wyglądało jak 0 zdarzeń.
+            # Wywołanie `-ListLog Security -ErrorAction Stop` poza blokiem `try` zawsze natychmiast rzuci
+            # `UnauthorizedAccessException` przy braku uprawnień, zanim zaczniemy szukać zdarzeń 4625.
+            "$null = Get-WinEvent -ListLog Security -ErrorAction Stop; "
             f"{filter_init}"
             # Rozróżniamy dwa przypadki wyjątków `Get-WinEvent`:
-            # - `NoMatchingEventsFound` oznacza po prostu brak nowych zdarzeń 4625 -> pusta tablica `@()` bez błędu,
-            # - każdy inny wyjątek (np. brak uprawnień Administratora do dziennika `Security`) rzucamy dalej (`throw`),
-            #   aby backend zwrócił operatorowi jasny komunikat zamiast cicho raportować 0 zdarzeń.
+            # - `NoMatchingEventsFound` (gdy dostęp do `Security` już zweryfikowano wyżej) oznacza po prostu brak
+            #   nowych zdarzeń 4625 -> pusta tablica `@()` bez błędu,
+            # - każdy inny wyjątek rzucamy dalej (`throw`), aby backend zwrócił operatorowi jasny komunikat błędu.
             "try { "
             f"  {fetch_cmd} "
             "} catch [System.Exception] { "

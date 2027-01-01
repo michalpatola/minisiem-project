@@ -35,6 +35,12 @@ body.dark {
   --siem-muted: var(--muted, var(--muted-color, #aaaaaa));
   --siem-accent: var(--primary, var(--accent-color, #e0e0e0));
   --siem-border: var(--border, var(--border-color, #555555));
+  /* Zmienna z `var()` zdefiniowana w `:root` ma już wyliczoną wartość jasną, dlatego kolory
+     statusów trzeba przypisać ponownie tutaj, żeby przejęły paletę z `body.dark`. */
+  --siem-critical: var(--critical-color, #f87171);
+  --siem-warning: var(--warning-color, #fbbf24);
+  --siem-ok: var(--ok-color, #4ade80);
+  --siem-info: var(--info-color, #cccccc);
 }
 
 /* Uniwersalna klasa ukrywająca widoki/zakładki/banery — `!important` gwarantuje wygraną nad `display: flex/grid`. */
@@ -242,7 +248,7 @@ body.dark {
 .siem-btn-danger {
   background: var(--siem-critical);
   border-color: var(--siem-critical);
-  color: #ffffff;
+  color: var(--siem-surface);
 }
 
 /* Pasek narzędzi nad tabelą alertów (nagłówek po lewej, filtry po prawej). */
@@ -266,9 +272,15 @@ body.dark {
 /* Dwukolumnowa siatka widoku Konfiguracja: po lewej Maszyny, po prawej Rejestr IP (IoC). */
 .siem-config-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  /* `min(100%, 360px)` zapobiega wystawaniu kolumny poza ekran węższy niż 360px. */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 1.25rem;
   align-items: start;
+}
+
+/* Bez tego szeroka tabela rozpychałaby kolumnę siatki, zamiast przewijać się w `.siem-table-wrap`. */
+.siem-config-grid > * {
+  min-width: 0;
 }
 
 /* Układ pionowy formularzy oraz dwukolumnowe wiersze pól `.siem-form-row`. */
@@ -300,7 +312,7 @@ body.dark {
 .siem-field select,
 .siem-filters select {
   padding: 0.42rem 0.6rem;
-  border: 1px solid var(--siem-border);
+  border: 1px solid var(--field-border, var(--siem-border));
   border-radius: var(--siem-radius);
   background: var(--siem-bg);
   color: var(--siem-text);
@@ -342,6 +354,21 @@ body.dark {
 
 .siem-mono {
   font-family: var(--siem-font-mono);
+}
+
+.siem-nowrap {
+  white-space: nowrap;
+}
+
+/* Tekst z logów (np. login podany przez atakującego) może być długim ciągiem bez spacji, więc łamiemy go w dowolnym miejscu. */
+.siem-untrusted {
+  min-width: 7rem;
+  overflow-wrap: anywhere;
+}
+
+/* Opis alertu to najdłuższa kolumna, więc dostaje więcej miejsca niż login. */
+.siem-alert-message {
+  min-width: 16rem;
 }
 
 /* Pigułkowe odznaki statusów (`.siem-badge`) — ramka dziedziczy kolor tekstu przez `currentColor`. */

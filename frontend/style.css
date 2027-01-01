@@ -1,19 +1,53 @@
 /* =================================================================== */
-/* style.css — Surowy szkielet bazowy (Wireframe)                      */
+/* style.css — Warstwa wizualna miniSIEM                               */
 /*                                                                     */
-/* Rola pliku: definiuje reset pudełek, typografię, nagłówek, stopkę   */
-/* oraz (w Etapie 5) globalne zmienne CSS motywu jasnego i ciemnego,   */
-/* które automatycznie przejmują arkusze `siem.css` i `auth.css`.      */
+/* Rola pliku: paleta motywu jasnego (`:root`) i ciemnego              */
+/* (`body.dark`), typografia, nagłówek, stopka i stan fokusu.          */
+/* Układ i komponenty są w `siem.css`, a okno logowania w `auth.css`.  */
+/* Oba arkusze biorą kolory ze zmiennych zdefiniowanych tutaj.         */
 /*                                                                     */
-/* TODO (Etap 5 — Autorska warstwa wizualna):                          */
-/* Zastąp ten surowy czarno-biały szkielet własną warstwą wizualną     */
-/* (możesz zaadaptować swój arkusz `style.css` z Laboratoriów 01–02):  */
-/* 1. Zdefiniuj zmienne kolorystyczne w `:root` oraz pełny motyw       */
-/*    ciemny w selektorze `body.dark` (`--bg`, `--card-bg`, `--text`,  */
-/*    `--muted`, `--primary`, `--border`, `--radius`).                 */
-/* 2. Dopracuj typografię, nagłówek `.site-header`, karty, formularze  */
-/*    (stany `:focus-visible`), przyciski oraz stopkę `.site-footer`.  */
+/* Zasada kolorów: jeden niebieski akcent dla elementów klikalnych,    */
+/* a czerwony, bursztynowy i zielony tylko dla stanów i alertów.       */
 /* =================================================================== */
+
+/* Motyw jasny (domyślny). */
+:root {
+  color-scheme: light;  /* Jasne paski przewijania i natywne kontrolki formularzy */
+
+  --bg: #f2f4f7;
+  --card-bg: #ffffff;
+  --text: #18212b;
+  --muted: #566372;
+  --primary: #1d5c8c;
+  --border: #d3dae2;
+  --field-border: #7f8c9a;  /* Mocniejsza ramka pól formularza (kontrast min. 3:1) */
+  --row-hover: #f5f8fb;
+  --radius: 6px;
+
+  --critical-color: #b3261e;
+  --warning-color: #8a5300;
+  --ok-color: #24703a;
+  --info-color: #566372;
+}
+
+/* Motyw ciemny — klasę `dark` przełącza `initThemeToggle()` w `app.js`. */
+body.dark {
+  color-scheme: dark;
+
+  --bg: #10151b;
+  --card-bg: #18202a;
+  --text: #e3e9ef;
+  --muted: #9dabb9;
+  --primary: #7db8e3;
+  --border: #2d3947;
+  --field-border: #6a7a8b;
+  --row-hover: #1e2833;
+
+  --critical-color: #ff8a80;
+  --warning-color: #f0b45a;
+  --ok-color: #79cf91;
+  --info-color: #9dabb9;
+}
 
 /* Reset modelu pudełkowego: padding i border wliczają się w szerokość/wysokość elementu,
    co zapobiega „rozjeżdżaniu” się siatek i pól input o szerokości 100%. */
@@ -23,19 +57,43 @@
   box-sizing: border-box;
 }
 
-/* Bazowe style dokumentu — domyślne czcionki systemowe (brak zewnętrznych fontów CDN!). */
+/* Kolumna na całą wysokość okna: `main` zajmuje wolne miejsce, więc stopka zostaje na dole. */
 body {
   margin: 0;
-  background: #ffffff;
-  color: #111111;
-  font-family: system-ui, -apple-system, sans-serif;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  /* Czcionki systemowe (brak zewnętrznych fontów CDN!). */
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   line-height: 1.5;
 }
 
-/* Górny pasek nagłówka z cienką linią oddzielającą od treści głównej. */
+main {
+  flex: 1;
+  /* Odstęp od krawędzi dla karty gościa na wąskim ekranie (`.siem-view` ma własny padding). */
+  padding-inline: clamp(0rem, 2vw, 1rem);
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+/* Wspólny, wyraźny fokus klawiatury. `:focus-visible` nie pokazuje obrysu po kliknięciu myszą. */
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Górny pasek nagłówka oddzielony linią od treści głównej. */
 .site-header {
-  border-bottom: 1px solid #888888;
-  padding: 0.75rem 1rem;
+  background: var(--card-bg);
+  border-bottom: 1px solid var(--border);
+  padding: 0.7rem 1rem;
 }
 
 /* Wyśrodkowany kontener nawigacji (max 1240px — spójny z `.siem-view` w `siem.css`).
@@ -54,20 +112,91 @@ body {
 .site-brand {
   display: flex;
   align-items: baseline;
-  gap: 0.6rem;
+  flex-wrap: wrap;
+  gap: 0 0.6rem;
+}
+
+.site-brand strong {
+  font-size: 1.15rem;
 }
 
 /* Prawa część paska: przycisk przełączania motywu oraz blok logowania/sesji. */
 .site-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.75rem;
 }
 
 /* Stopka na dole strony. */
 .site-footer {
-  border-top: 1px solid #888888;
-  padding: 1rem;
+  border-top: 1px solid var(--border);
+  padding: 0.75rem 1rem;
   text-align: center;
   font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* ------------------------------------------------------------------- */
+/* Wykończenie komponentów z `siem.css`                                */
+/* ------------------------------------------------------------------- */
+
+.siem-nav-tabs .nav-tab:hover {
+  border-color: var(--primary);
+}
+
+.siem-guest-notice h2 {
+  margin-top: 0.25rem;
+}
+
+/* Jeden rozmiar nagłówków sekcji w obu widokach. */
+.siem-config-grid h2 {
+  margin: 0 0 0.9rem;
+  font-size: 1.15rem;
+}
+
+/* Tytuł tabeli alertów w jednej linii z filtrami. */
+.siem-subsection .siem-toolbar h2 {
+  margin: 0;
+}
+
+/* Mniejsze odstępy, żeby obie tabele mieściły się obok siebie bez poziomego przewijania. */
+.siem-config-grid .siem-table th,
+.siem-config-grid .siem-table td {
+  padding-inline: 0.45rem;
+}
+
+/* Przyciski „Edytuj” i „Usuń” zostają obok siebie, a wiersze są niższe. */
+#hostsTableAdmin .siem-host-actions {
+  flex-wrap: nowrap;
+}
+
+/* Cyfry o równej szerokości, żeby liczby w kafelkach i tabelach nie „skakały” po odświeżeniu. */
+.siem-kpi-card .siem-kpi-value,
+.siem-table {
+  font-variant-numeric: tabular-nums;
+}
+
+.siem-kpi-card .siem-kpi-value {
+  font-size: 2rem;
+  line-height: 1.1;
+}
+
+.siem-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
+.siem-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+/* Metadane alertu: znaki `\n` z `openRawLogModal` zamieniają się w osobne linie. */
+#rawLogMeta {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+/* Przyciemnienie tła pod oknami modalnymi w obu motywach. */
+dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
 }
