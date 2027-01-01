@@ -16,10 +16,27 @@ Komplet 9 schematów zgodny z Sekcją 3.2 specyfikacji:
 3. Telemetria, potok logów i alerty: `TelemetryResponse`, `LogFetchResponse`, `AlertResponse`
 """
 import ipaddress  # Moduł standardowy Pythona do rygorystycznej walidacji adresów IPv4/IPv6
-from datetime import datetime
-from typing import Literal  # Ogranicza dopuszczalne wartości pola wyłącznie do zamkniętej listy napisów
+from datetime import datetime, timezone
+from typing import Annotated, Literal  # `Literal` ogranicza wartości do białej listy; `Annotated` dokleja walidator do typu
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    """
+    Dopina strefę czasową UTC do „naiwnych” obiektów `datetime` (`tzinfo is None`) odczytanych z SQLite.
+    SQLite nie zapisuje strefy czasowej natywnie, więc bez tej konwersji FastAPI wysyła w JSON datę
+    bez sufiksu `Z` (np. `"2027-01-01T22:25:00"`), przez co przeglądarkowe `new Date(...)` traktuje ją
+    jako czas lokalny użytkownika i przy przeliczaniu do UTC przesuwa wynik o kolejną godzinę.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+# Typ wielokrotnego użytku dla wszystkich pól daty w schematach `*Response`:
+# `AfterValidator(_ensure_utc)` gwarantuje, że każda data wychodząca z API ma jawne UTC (sufiks `Z` w JSON).
+UtcDatetime = Annotated[datetime, AfterValidator(_ensure_utc)]
 
 
 # =====================================================================
@@ -89,7 +106,7 @@ class HostResponse(BaseModel):
     ssh_user: str | None
     ssh_port: int
     is_active: bool
-    created_at: datetime
+    created_at: UtcDatetime
 
     # Domyślnie Pydantic potrafi zamieniać na JSON zwykłe słowniki,
     # natomiast nasze endpointy zwracają obiekty ORM SQLAlchemy, które przechowują dane w atrybutach,
@@ -138,7 +155,7 @@ class IOCResponse(BaseModel):
     ip_address: str
     status: str
     notes: str | None
-    last_seen: datetime
+    last_seen: UtcDatetime
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -163,7 +180,7 @@ class TelemetryResponse(BaseModel):
     uptime: str
     # Ocena kondycji względem progów `TELEMETRY_WARN_*` z `config.py` (lub `OFFLINE` dla nieaktywnej maszyny).
     status: Literal["OK", "WARNING", "OFFLINE"]
-    checked_at: datetime
+    checked_at: UtcDatetime
     # Lista nazw zasobów, które przekroczyły próg ostrzegawczy (np. `["ram"]`), bez ujawniania samych wartości progów z `.env`.
     exceeded_metrics: list[Literal["cpu", "ram", "disk"]] = Field(default_factory=list)
 
@@ -183,7 +200,7 @@ class AlertResponse(BaseModel):
 
     id: int
     host_id: int
-    timestamp: datetime
+    timestamp: UtcDatetime
     alert_type: str
     source_ip: str
     target_user: str
