@@ -180,19 +180,23 @@ class LogAnalyzer:
         Pominięte wiersze nie giną, bo komplet zdarzeń jest już zapisany w pliku `.parquet`.
         """
         # `~` to negacja maski logicznej w pandas: zostawiamy wiersze, które NIE należą do zbioru.
-        events = df[~df["source_ip"].str.strip().str.upper().isin(IGNORED_LOCAL_SOURCES)]
+        source_ips = df["source_ip"].str.strip()
+        events = df[~source_ips.str.upper().isin(IGNORED_LOCAL_SOURCES)].copy()
+        # Zapisujemy adres bez spacji, żeby `groupby("source_ip")` nie rozbił jednego IP na dwie grupy.
+        events["source_ip"] = source_ips.loc[events.index]
 
         # Obie linie jednej próby mają ten sam port źródłowy (`... from <ip> port 54328`), więc po nim poznajemy,
-        # że dotyczą tego samego połączenia. Zachłanne `.*` wybiera ostatni `port` w linii, czyli ten dopisany
-        # przez `sshd`, a nie ewentualny tekst z loginu podanego przez atakującego.
-        ports = events["raw_log"].str.extract(r".*\bport (\d+)", expand=False).fillna("")
+        # że dotyczą tego samego połączenia. Kotwica `$` dopuszcza tylko port dopisany przez `sshd` na końcu linii,
+        # a nie tekst z loginu podanego przez atakującego (np. `bob port 999`). Brak portu daje pusty napis.
+        ports = events["raw_log"].str.extract(r"\bport (\d+)(?: ssh2)?\s*$", expand=False).fillna("")
         connections = list(zip(events["source_ip"], events["target_user"], ports, strict=True))
         # `INVALID_USER` pomijamy tylko wtedy, gdy to samo połączenie ma również `FAILED_LOGIN`.
         # Samo `INVALID_USER` (np. skaner, który nie wysłał hasła) nadal liczy się jako próba.
+        # Wpisów bez portu (`connection[2] == ""`) nie łączymy, bo nie wiadomo, czy to jedno połączenie.
         failed_connections = {
             connection
             for connection, alert_type in zip(connections, events["alert_type"], strict=True)
-            if alert_type == "FAILED_LOGIN"
+            if alert_type == "FAILED_LOGIN" and connection[2]
         }
         is_duplicate = [
             alert_type == "INVALID_USER" and connection in failed_connections

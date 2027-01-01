@@ -521,6 +521,8 @@ def collect_and_analyze_logs(
         for rec in records
     )
     previous_fetch = log_source.last_fetch  # potrzebny do cofnięcia znacznika, gdyby analiza się nie powiodła
+    # Po `rollback()` odczyt `host.hostname` wymagałby zapytania do bazy, która mogła właśnie zawieść.
+    hostname = host.hostname
     log_source.last_fetch = max(fetch_started_at, newest_record_ts)
     # Zapisujemy archiwum i `last_fetch` w SQLite PRZED uruchomieniem silnika korelacji z Etapu 4.
     db.commit()
@@ -536,13 +538,17 @@ def collect_and_analyze_logs(
         # `rollback()` wycofuje niepełne wyniki analizy, a archiwum z Kroku 3 zostaje, bo ma już własny commit.
         db.rollback()
         # Bez cofnięcia znacznika te zdarzenia nie zostałyby już nigdy przeanalizowane.
-        log_source.last_fetch = previous_fetch
-        db.commit()
+        try:
+            log_source.last_fetch = previous_fetch
+            db.commit()
+        except SQLAlchemyError:
+            # Baza nadal nie przyjmuje zapisu (np. jest zablokowana). Operator i tak ma dostać opisany błąd 500 niżej.
+            db.rollback()
         # Podajemy tylko nazwę wyjątku, bo treść `SQLAlchemyError` zawiera zapytanie SQL razem z danymi z logów.
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=(
-                f"Logi maszyny '{host.hostname}' zapisano w archiwum {filename}, "
+                f"Logi maszyny '{hostname}' zapisano w archiwum {filename}, "
                 f"ale analiza nie powiodła się ({type(exc).__name__})."
             ),
         ) from exc
