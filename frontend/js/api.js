@@ -15,9 +15,9 @@
  * - Obiekt `authApi` (100% kompatybilny z `js/auth.js` z Lab 03).
  * - Wzorcowy obiekt `hostsApi` (pełny CRUD `/api/hosts`).
  *
- * Zadania do samodzielnej implementacji:
- * - Etap 1: Uzupełnij metody `getAll`, `create`, `update`, `remove` w obiekcie `iocsApi`.
- * - Etap 2–5: Uzupełnij metody `getTelemetry`, `fetchHostLogs`, `getAlerts` w obiekcie `logsApi`.
+ * Zaimplementowane w kolejnych etapach:
+ * - Etap 1: `iocsApi` (CRUD rejestru reputacji IP).
+ * - Etapy 2 i 5: `logsApi` (telemetria, uruchomienie potoku logów, lista alertów z filtrami).
  */
 
 // Dopasowanie hosta (`127.0.0.1` vs `localhost`) do paska adresu przeglądarki gwarantuje,
@@ -301,14 +301,34 @@ export const logsApi = {
     return await res.json();
   },
 
+  /**
+   * Uruchamia potok logów maszyny: pobranie, archiwum Parquet i korelację (`POST /api/hosts/{hostId}/logs`).
+   * Zwraca podsumowanie `{ host_id, fetched_records, archive_file, alerts_created }`.
+   */
   async fetchHostLogs(hostId) {
-    // TODO (Etap 5): Wyślij POST /hosts/{hostId}/logs uruchamiający potok ETL + analizę pandas.
-    throw new Error("TODO (Etap 5): Uzupełnij metodę logsApi.fetchHostLogs() w pliku js/api.js.");
+    const res = await request("/hosts/" + encodeURIComponent(hostId) + "/logs", {
+      method: "POST",
+    });
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się pobrać i przeanalizować logów maszyny."));
+    }
+    return await res.json();
   },
 
+  /** Pobiera alerty od najnowszych (`GET /api/alerts`), opcjonalnie filtrowane po `{ severity, host_id }`. */
   async getAlerts(filters = {}) {
-    // TODO (Etap 5): Wyślij GET /alerts z opcjonalnymi parametrami (?severity=...&host_id=...) przez URLSearchParams.
-    // Obiekt `filters` z `app.js` przekazuje klucze `{ severity, host_id }` (pomiń puste wartości "").
-    return [];
+    // `URLSearchParams` sam koduje znaki specjalne. Puste wartości pomijamy, bo `?severity=` backend odrzuca kodem 422.
+    const params = new URLSearchParams();
+    for (const key of ["severity", "host_id"]) {
+      if (filters[key]) {
+        params.set(key, filters[key]);
+      }
+    }
+    const query = params.toString();
+    const res = await request(query ? `/alerts?${query}` : "/alerts");
+    if (!res.ok) {
+      throw new Error(await extractErrorMessage(res, "Nie udało się pobrać listy alertów."));
+    }
+    return await res.json();
   },
 };
