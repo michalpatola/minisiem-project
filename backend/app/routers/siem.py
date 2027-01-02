@@ -12,15 +12,19 @@ Kontrakty tras, schematów wejścia/wyjścia, kodów HTTP oraz autoryzacji znajd
 w dokumencie `miniSIEM_specyfikacja.md` (Sekcja 3.4 oraz Etapy 1–4).
 """
 from datetime import timezone
+from typing import Literal
+
 import paramiko
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_current_user, get_db
-from app.models.siem import Host, IPRegistry, LogArchive, LogSource, utc_now
+from app.models.siem import Alert, Host, IPRegistry, LogArchive, LogSource, utc_now
 from app.models.user import User
 from app.schemas.siem import (
+    AlertResponse,
     HostCreate,
     HostResponse,
     HostUpdate,
@@ -346,7 +350,7 @@ def delete_ioc(
 
 
 # =====================================================================
-# 3. Telemetria (Etap 2), potok ETL logów (Etap 3 + podpięcie Etapu 4) oraz alerty (Etap 4)
+# 3. Telemetria (Etap 2), potok ETL logów (Etapy 3–4) oraz alerty (Etap 4)
 #    Autoryzacja `Depends(get_current_user)` (401 bez sesji) jest egzekwowana na każdej trasie.
 # =====================================================================
 
@@ -408,7 +412,7 @@ def get_host_telemetry(
 #  1. zapisuje nowy plik .parquet na dysku w backend/storage/,
 #  2. dodaje wpis w tabeli log_archives,
 #  3. tworzy/aktualizuje znacznik last_fetch w log_sources,
-#  4. (w Etapie 4) dopisuje wpisy do ip_registry i nowe alerty do tabeli alerts.
+#  4. dopisuje wpisy do ip_registry i nowe alerty do tabeli alerts.
 # Poza tym nie jest idempotentna, bo logi pobieramy przyrostowo!
 @router.post(
     "/hosts/{host_id}/logs",
@@ -432,8 +436,9 @@ def collect_and_analyze_logs(
     - Krok 3 (Etap 3): jeśli pobrano >= 1 rekord, NAJPIERW trwały zapis dowodu w pliku `.parquet`
       (`LogAnalyzer.save_logs_to_parquet`), rejestracja w `LogArchive`, aktualizacja `LogSource.last_fetch`
       i `db.commit()` — materiał dowodowy zostaje utrwalony przed uruchomieniem analizy.
-    - Kroki 4–6 (gotowy punkt podpięcia Etapu 4): wywołanie `LogAnalyzer.analyze_parquet(db, host.id, filename)`,
-      zapis wygenerowanych alertów w SQLite i zwrot podsumowania `LogFetchResponse`.
+    - Kroki 4–5 (Etap 4): korelacja zapisanego pliku przez `LogAnalyzer.analyze_parquet(db, host.id, filename)`.
+    - Krok 6 (Etap 4): zapis alertów i zmian w `ip_registry` w SQLite oraz zwrot podsumowania `LogFetchResponse`.
+      Gdy analiza się nie powiedzie, cofamy `last_fetch`, żeby następne pobranie objęło te same zdarzenia.
     """
     _ = current_user
 
@@ -515,17 +520,38 @@ def collect_and_analyze_logs(
         else rec["timestamp"].replace(tzinfo=timezone.utc)
         for rec in records
     )
+    previous_fetch = log_source.last_fetch  # potrzebny do cofnięcia znacznika, gdyby analiza się nie powiodła
+    # Po `rollback()` odczyt `host.hostname` wymagałby zapytania do bazy, która mogła właśnie zawieść.
+    hostname = host.hostname
     log_source.last_fetch = max(fetch_started_at, newest_record_ts)
     # Zapisujemy archiwum i `last_fetch` w SQLite PRZED uruchomieniem silnika korelacji z Etapu 4.
     db.commit()
 
-    # KROKI 4–6 (gotowy punkt podpięcia Etapu 4):
-    # Do czasu implementacji `LogAnalyzer.analyze_parquet` metoda zwraca `[]`;
-    # po wdrożeniu Etapu 4 automatycznie utrwali wygenerowane obiekty `Alert` w tabeli `alerts`.
-    created_alerts = LogAnalyzer.analyze_parquet(db, host.id, filename)
-    if created_alerts:
+    # KROKI 4–6: Korelacja SOC na podstawie zapisanego pliku i zapis jej wyników.
+    try:
+        created_alerts = LogAnalyzer.analyze_parquet(db, host.id, filename)
         db.add_all(created_alerts)
+        # Zatwierdzamy także przy zerowej liczbie alertów, bo analiza mogła zmienić `ip_registry`
+        # (np. `last_seen` adresu `TRUSTED`).
         db.commit()
+    except (ValueError, OSError, SQLAlchemyError) as exc:
+        # `rollback()` wycofuje niepełne wyniki analizy, a archiwum z Kroku 3 zostaje, bo ma już własny commit.
+        db.rollback()
+        # Bez cofnięcia znacznika te zdarzenia nie zostałyby już nigdy przeanalizowane.
+        try:
+            log_source.last_fetch = previous_fetch
+            db.commit()
+        except SQLAlchemyError:
+            # Baza nadal nie przyjmuje zapisu (np. jest zablokowana). Operator i tak ma dostać opisany błąd 500 niżej.
+            db.rollback()
+        # Podajemy tylko nazwę wyjątku, bo treść `SQLAlchemyError` zawiera zapytanie SQL razem z danymi z logów.
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                f"Logi maszyny '{hostname}' zapisano w archiwum {filename}, "
+                f"ale analiza nie powiodła się ({type(exc).__name__})."
+            ),
+        ) from exc
 
     return LogFetchResponse(
         host_id=host.id,
@@ -537,6 +563,7 @@ def collect_and_analyze_logs(
 
 @router.get(
     "/alerts",
+    response_model=list[AlertResponse],
     status_code=status.HTTP_200_OK,
     tags=["Telemetry, Logs & Alerts"],
     summary="Pobranie listy alertów bezpieczeństwa z opcjonalnym filtrowaniem",
@@ -546,16 +573,26 @@ def list_alerts(
     # Domyślne `None` oznacza brak filtrowania po danym polu.
     # Query(...) z FastAPI to odpowiednik Field(...) z Pydantica, ale przeznaczony dla parametrów zapytania w adresie
     # URL (query string), czyli wszystkiego, co stoi po znaku ? w adresie.
-    severity: str | None = Query(default=None, description="Filtr poziomu: INFO, WARNING lub CRITICAL"),
+    # `Literal` odrzuca kodem 422 każdy poziom spoza listy (w tym próby SQL Injection).
+    severity: Literal["INFO", "WARNING", "CRITICAL"] | None = Query(
+        default=None, description="Filtr poziomu: INFO, WARNING lub CRITICAL"
+    ),
     host_id: int | None = Query(default=None, description="Filtr identyfikatora maszyny"),
     db: Session = Depends(get_db),
     # Wymuszenie aktywnej sesji (ADMIN lub ANALYST) — brak sesji zwraca 401 Unauthorized.
     current_user: User = Depends(get_current_user),
-):
+) -> list[Alert]:
     """
-    TODO (Etap 4):
-    Zwróć listę alertów (`list[AlertResponse]`) posortowaną od najnowszych,
-    z uwzględnieniem opcjonalnych filtrów `severity` oraz `host_id`.
+    Zwraca alerty posortowane od najnowszych, z opcjonalnym filtrem poziomu (`severity`) i maszyny (`host_id`).
+    Podanie obu filtrów naraz łączy je przez AND, a brak pasujących alertów daje pustą listę.
     """
-    _ = (severity, host_id, db, current_user)
-    return []
+    _ = current_user
+
+    # Przy tym samym czasie zdarzenia wyżej pokazujemy alert zapisany później (malejąco po `id`).
+    stmt = select(Alert).order_by(Alert.timestamp.desc(), Alert.id.desc())
+    # `where()` zwraca nowe zapytanie, dlatego wynik trzeba przypisać z powrotem do `stmt`.
+    if severity is not None:
+        stmt = stmt.where(Alert.severity == severity)
+    if host_id is not None:
+        stmt = stmt.where(Alert.host_id == host_id)
+    return list(db.scalars(stmt).all())
